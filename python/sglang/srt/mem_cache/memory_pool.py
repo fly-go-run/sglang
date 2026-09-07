@@ -2134,6 +2134,10 @@ class MHATokenToKVPool(KVCache):
         Override when the registerable storage differs from k/v_buffer."""
         return self.k_buffer + self.v_buffer
 
+    def get_kv_layer_ids(self):
+        """Global layer IDs in the K-then-V registration order."""
+        return list(range(self.start_layer, self.start_layer + self.layer_num)) * 2
+
     def get_contiguous_buf_infos(self):
         """(ptrs, lens, item_lens) for PD KV transfer, derived from the descriptors.
         ``lens`` is the final span at the CURRENT serving size -- for a post-capture

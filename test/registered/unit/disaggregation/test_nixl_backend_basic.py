@@ -31,6 +31,7 @@ from sglang.srt.disaggregation.nixl.conn import (
     TransferKVChunk,
     TransferStatus,
 )
+from sglang.srt.disaggregation.utils import build_transfer_entry_pairs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -347,6 +348,7 @@ class TestNixlKVSenderChunkPolicy(CustomTestCase):
 class TestNixlAbortHandling(CustomTestCase):
     def _make_manager(self, request_status=None):
         mgr = object.__new__(NixlKVManager)
+        mgr.transfer_source_rank = 0
         mgr.request_status = dict(request_status or {})
         mgr.enable_staging = False
         mgr._sender_room_lock = threading.RLock()
@@ -368,6 +370,7 @@ class TestNixlAbortHandling(CustomTestCase):
         ep = NetworkAddress("127.0.0.1", 5555).to_tcp()
         mgr._staging_ctx = SimpleNamespace(prefetch_sockets={ep: sock})
         mgr.agent = SimpleNamespace(name="prefill-rank0")
+        mgr.transfer_source_rank = 1
         mgr.kv_args = SimpleNamespace(engine_rank=1)
 
         mgr._report_room_stopped(17, "boom")
@@ -518,6 +521,7 @@ class TestNixlAbortHandling(CustomTestCase):
 class TestNixlUpdateStatus(CustomTestCase):
     def _make_manager(self, request_status):
         mgr = object.__new__(NixlKVManager)
+        mgr.transfer_source_rank = 0
         mgr.request_status = dict(request_status)
         return mgr
 
@@ -543,6 +547,7 @@ class TestNixlUpdateStatus(CustomTestCase):
 class TestNixlTransferWorker(CustomTestCase):
     def _make_manager(self, room):
         mgr = object.__new__(NixlKVManager)
+        mgr.transfer_source_rank = 0
         mgr.request_status = {room: KVPoll.WaitingForInput}
         mgr.transfer_infos = {
             room: {
@@ -729,6 +734,7 @@ class TestNixlTransferWorker(CustomTestCase):
 class TestNixlNotifications(CustomTestCase):
     def _make_manager(self, messages, required=None):
         mgr = object.__new__(NixlKVManager)
+        mgr.transfer_source_rank = 0
         mgr.agent = NotificationFakeAgent(messages)
         mgr.transfer_statuses = defaultdict(TransferStatus)
         mgr.required_prefill_response_num_table = required or {}
@@ -869,6 +875,7 @@ class TestNixlReceiverPoll(CustomTestCase):
 class TestNixlNodeFailure(CustomTestCase):
     def _make_manager(self):
         mgr = object.__new__(NixlKVManager)
+        mgr.transfer_source_rank = 0
         mgr.connection_lock = threading.Lock()
         # Connection keys are "{addr}_{dp_rank}_{cp_rank}_{tp_rank}".
         mgr.connection_pool = {
@@ -924,9 +931,72 @@ class TestNixlNodeFailure(CustomTestCase):
         self.assertNotIn(9, mgr.request_status)
 
 
+class TestNixlPipelineKV(CustomTestCase):
+    def test_prepared_transfer_targets_each_pipeline_layer(self):
+        for pp_size in (1, 2, 4):
+            count = 48 // pp_size
+            for rank in range(pp_size):
+                with self.subTest(pp_size=pp_size, rank=rank):
+                    layers = list(range(rank * count, (rank + 1) * count))
+                    mgr = object.__new__(NixlKVManager)
+                    mgr.enable_staging = False
+                    mgr.pp_size = pp_size
+                    mgr.attn_tp_size = 1
+                    mgr.is_mla_backend = False
+                    mgr.src_mem_kind = "VRAM"
+                    mgr.prep_handles = {}
+                    mgr._num_slots_src = 100
+                    mgr.kv_args = SimpleNamespace(
+                        kv_layer_ids=layers * 2,
+                        kv_item_lens=[64] * (count * 2),
+                        kv_data_ptrs=list(range(count * 2)),
+                        gpu_id=0,
+                    )
+                    mgr._init_equal_tp_prep_handle = MagicMock()
+                    peer = SimpleNamespace(
+                        agent_name="decode",
+                        decode_tp_size=1,
+                        dst_kv_layer_ids=list(range(48)) * 2,
+                        dst_kv_item_lens=[64] * 96,
+                        dst_kv_mem_kinds=["VRAM"] * 96,
+                        dst_kv_ptrs=list(range(96)),
+                        dst_num_slots=200,
+                        gpu_id=0,
+                    )
+                    mgr._prepare_payload_xfer(peer)
+                    call = mgr._init_equal_tp_prep_handle.call_args
+                    self.assertEqual(
+                        call.args[1], layers + [x + 48 for x in layers]
+                    )
+                    self.assertEqual(
+                        call.kwargs["kv_data_lens"], [12800] * (count * 2)
+                    )
+
+    def test_stale_decode_metadata_fails_before_transfer(self):
+        for dst_ids in ([], [0, 1, 0, 1], [24]):
+            with self.subTest(dst_ids=dst_ids):
+                with self.assertRaises(RuntimeError):
+                    build_transfer_entry_pairs([24, 25, 24, 25], dst_ids, 4, 8)
+
+    def test_non_pipeline_speculative_peer_preserves_positional_pairing(self):
+        self.assertEqual(
+            build_transfer_entry_pairs([0, 1], [], 2, 3, True), [(0, 0), (1, 1)]
+        )
+
+    def test_completion_waits_for_every_pipeline_source(self):
+        status = TransferStatus(num_pp_ranks_expected=2, received_aux=True)
+        status.received_kvs_per_pp[0].add(0)
+        status.expected_kvs_per_pp[0] = 1
+        self.assertFalse(status.is_done())
+        status.received_kvs_per_pp[1].add(0)
+        status.expected_kvs_per_pp[1] = 1
+        self.assertTrue(status.is_done())
+
+
 class TestNixlStaging(CustomTestCase):
     def _make_manager(self, agent=None):
         mgr = object.__new__(NixlKVManager)
+        mgr.transfer_source_rank = 0
         mgr.agent = agent or StagingFakeAgent()
         mgr.attn_tp_size = 2
         mgr.is_mla_backend = False
@@ -937,6 +1007,7 @@ class TestNixlStaging(CustomTestCase):
             total_kv_head_num=2,
             kv_head_num=1,
         )
+        mgr.transfer_source_rank = 1
         mgr.server_args = SimpleNamespace(chunked_prefill_size=4)
         mgr._staging_ctx = PrefillStagingContext(
             invariant_counters=StagingInvariantCounters()
