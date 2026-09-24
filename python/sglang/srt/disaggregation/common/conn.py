@@ -109,6 +109,7 @@ class PrefillServerInfo:
 class PrefillRankInfo:
     rank_ip: str
     rank_port: int
+    transfer_capabilities: List[str] = dataclasses.field(default_factory=list)
 
     def __post_init__(self):
         self.rank_ip = str(self.rank_ip)
@@ -595,6 +596,9 @@ class CommonKVManager(BaseKVManager):
             )
         return synced_port
 
+    def get_bootstrap_transfer_capabilities(self) -> List[str]:
+        return []
+
     def register_to_bootstrap(self):
         """Register prefill server info to bootstrap server via HTTP PUT."""
         if self.dist_init_addr:
@@ -625,6 +629,7 @@ class CommonKVManager(BaseKVManager):
             "system_dp_rank": self.system_dp_rank,
             "rank_ip": self.local_ip,
             "rank_port": self.rank_port,
+            "transfer_capabilities": self.get_bootstrap_transfer_capabilities(),
             "page_size": self.kv_args.page_size,
             "kv_cache_dtype": self.server_args.kv_cache_dtype,
             "load_balance_method": self.server_args.load_balance_method,
@@ -1563,6 +1568,7 @@ class CommonKVBootstrapServer(BaseKVBootstrapServer):
             tp_group_table[pp_rank] = PrefillRankInfo(
                 rank_ip=rank_ip,
                 rank_port=rank_port,
+                transfer_capabilities=data.get("transfer_capabilities", []),
             )
 
             self._registered_count += 1

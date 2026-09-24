@@ -86,6 +86,7 @@ except ImportError:
     _NIXL_TRANSPORT_DEADLINE_ERRORS = ()
 
 logger = logging.getLogger(__name__)
+_TIMING_PROFILE = os.environ.get("SGLANG_NIXL_TIMING_PROFILE", "0") == "1"
 
 GUARD = "NixlMsgGuard".encode("ascii")
 KV_MEM_KINDS = {"VRAM", "DRAM"}
@@ -279,6 +280,7 @@ class KVArgsRegisterInfo:
     # Append optional fields to preserve existing positional construction.
     staging: Optional[StagingRegisterInfo] = None
     dst_kv_layer_ids: list[int] = dataclasses.field(default_factory=list)
+    use_tp1_staging: bool = False
 
     @classmethod
     def from_zmq(cls, msg: List[bytes]):
@@ -336,6 +338,7 @@ class KVArgsRegisterInfo:
             dst_state_item_lens=dst_state_item_lens,
             dst_state_dim_per_tensor=dst_state_dim_per_tensor,
             staging=StagingRegisterInfo.from_zmq_fields(msg, 14),
+            use_tp1_staging=len(msg) > 21 and msg[21] == b"1",
         )
 
 
@@ -444,6 +447,22 @@ class NixlKVManager(CommonKVManager):
         server_args: ServerArgs,
         is_mla_backend: Optional[bool] = False,
     ):
+        # Set before CommonKVManager registers this rank with bootstrap. Old
+        # peers advertise no capability and keep the direct equal-TP path.
+        self.enable_tp1_staging = envs.SGLANG_NIXL_TP1_STAGING.get()
+        if self.enable_tp1_staging:
+            backend_params = json.loads(
+                envs.SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS.get()
+            )
+            if (
+                not envs.SGLANG_DISAGG_STAGING_BUFFER.get()
+                or envs.SGLANG_DISAGGREGATION_NIXL_BACKEND.get() != "UCX"
+                or backend_params.get("vram_staging") != "true"
+            ):
+                raise ValueError(
+                    "SGLANG_NIXL_TP1_STAGING requires the staging buffer and "
+                    "UCX vram_staging=true"
+                )
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.transfer_source_rank = (
             self.kv_args.pp_rank * self.server_args.tp_size + self.kv_args.engine_rank
@@ -573,6 +592,24 @@ class NixlKVManager(CommonKVManager):
                 f"Unsupported DisaggregationMode: {self.disaggregation_mode}"
             )
 
+    def get_bootstrap_transfer_capabilities(self) -> List[str]:
+        if (
+            self.enable_tp1_staging
+            and self.attn_tp_size == 1
+            and self.attn_cp_size == 1
+            and self.pp_size == 1
+            and not self.is_mla_backend
+            and not self.is_hybrid_mla_backend
+            and all(
+                kind == "VRAM"
+                for kind in (
+                    getattr(self.kv_args, "kv_data_mem_kinds", None) or ["VRAM"]
+                )
+            )
+        ):
+            return ["nixl_tp1_staging_v1"]
+        return []
+
     def _init_staging_prefill_ctx(self):
         from sglang.srt.disaggregation.common.staging_handler import (
             PrefillStagingContext,
@@ -635,6 +672,27 @@ class NixlKVManager(CommonKVManager):
             "v_buffers": v_buffers,
             "page_size": page_size,
         }
+        if (
+            self.get_bootstrap_transfer_capabilities()
+            and self.disaggregation_mode == DisaggregationMode.PREFILL
+        ):
+            from sglang.srt.disaggregation.common.staging_buffer import (
+                staging_grid_tokens,
+            )
+
+            tokens = staging_grid_tokens(
+                self.server_args.chunked_prefill_size, page_size
+            )
+            needed = tokens * sum(
+                buf.shape[-2] * buf.shape[-1] * buf.element_size()
+                for buf in [*k_buffers, *v_buffers]
+            )
+            if any(not buf.fits(needed) for buf in self._staging_ctx.buffers):
+                raise ValueError(
+                    "TP1 bulk staging needs at least "
+                    f"{needed} bytes per worker; increase "
+                    "SGLANG_DISAGG_STAGING_BUFFER_SIZE_MB"
+                )
 
     def register_staging_room_bootstrap(self, room, bootstrap_infos, receiver):
         self._staging_ctx.room_bootstrap[room] = bootstrap_infos
@@ -905,8 +963,7 @@ class NixlKVManager(CommonKVManager):
         needs_staging = any(
             not tinfo.is_dummy()
             and tinfo.agent_name in self.decode_kv_args_table
-            and self.decode_kv_args_table[tinfo.agent_name].decode_tp_size
-            != self.attn_tp_size
+            and self._is_staging_peer(self.decode_kv_args_table[tinfo.agent_name])
             for tinfo in room_infos.values()
         )
         if not needs_staging:
@@ -1269,7 +1326,14 @@ class NixlKVManager(CommonKVManager):
             self.enable_staging
             and peer_info.staging is not None
             and not self.is_mla_backend
-            and peer_info.decode_tp_size != self.attn_tp_size
+            and (
+                peer_info.decode_tp_size != self.attn_tp_size
+                or (
+                    self.enable_tp1_staging
+                    and self.attn_tp_size == peer_info.decode_tp_size == 1
+                    and peer_info.use_tp1_staging
+                )
+            )
         )
 
     def _prepare_payload_xfer(self, peer_info: KVArgsRegisterInfo):
@@ -1389,12 +1453,12 @@ class NixlKVManager(CommonKVManager):
 
         while True:
             kv_chunk: TransferKVChunk = queue.get()
+            timing_dequeued = time.perf_counter() if _TIMING_PROFILE else 0.0
             room = kv_chunk.room
             try:
-                if (
-                    self.check_status(room) == KVPoll.Failed
-                    or self._staging_stop_is_pending(room)
-                ):
+                if self.check_status(
+                    room
+                ) == KVPoll.Failed or self._staging_stop_is_pending(room):
                     # Nothing of this room is in flight on this rank (its
                     # chunks are serialized on this worker): tell decode it
                     # may reclaim the room's extents. The second test covers a
@@ -1634,17 +1698,29 @@ class NixlKVManager(CommonKVManager):
                     # Chunk has been re-enqueued; do not advance status.
                     continue
 
-                if self.enable_staging:
-                    outcome = self._finish_staging_sender_chunk(
-                        room, kv_chunk.chunk_id
+                if _TIMING_PROFILE:
+                    logger.info(
+                        "[NIXL_TIMING_WORKER] room=%s chunk=%s worker=%s pages=%s "
+                        "queue_ms=%.3f active_ms=%.3f",
+                        room,
+                        kv_chunk.chunk_id,
+                        worker_idx,
+                        len(kv_chunk.prefill_kv_indices),
+                        (
+                            timing_dequeued
+                            - getattr(kv_chunk, "_timing_enqueued", timing_dequeued)
+                        )
+                        * 1000,
+                        (time.perf_counter() - timing_dequeued) * 1000,
                     )
+
+                if self.enable_staging:
+                    outcome = self._finish_staging_sender_chunk(room, kv_chunk.chunk_id)
                     if outcome == _STAGING_ROOM_STOPPED:
                         # Failed (decode abort, a sibling rank's failure, ...)
                         # while this chunk was in flight; the chunk is now
                         # terminal, so this rank is quiescent for the room.
-                        self._report_room_stopped(
-                            room, "room failed during transfer"
-                        )
+                        self._report_room_stopped(room, "room failed during transfer")
                         continue
                     if outcome != _STAGING_ROOM_DONE:
                         continue
@@ -1990,6 +2066,7 @@ class NixlKVManager(CommonKVManager):
             and "" in self.prep_handles
             and peer_name in self.prep_handles
         ):
+            timing_prepare = time.perf_counter() if _TIMING_PROFILE else 0.0
             src_prep = self.prep_handles[""]
             dst_prep = self.prep_handles[peer_name]
             info = self.decode_kv_args_table[peer_name]
@@ -2015,7 +2092,16 @@ class NixlKVManager(CommonKVManager):
             )
             if not xfer_handle:
                 raise Exception("KVSender failed to create prepped transfer")
+            timing_post = time.perf_counter() if _TIMING_PROFILE else 0.0
             state = self.agent.transfer(xfer_handle)
+            if _TIMING_PROFILE:
+                logger.info(
+                    "[NIXL_TIMING_PREP] notif=%s indices=%s prepare_ms=%.3f post_ms=%.3f",
+                    notif,
+                    len(src_indices),
+                    (timing_post - timing_prepare) * 1000,
+                    (time.perf_counter() - timing_post) * 1000,
+                )
             if state == "ERR":
                 self._release_xfer_handles([xfer_handle], -1)
                 raise Exception("KVSender failed to post prepped transfer")
@@ -3047,17 +3133,18 @@ class NixlKVManager(CommonKVManager):
         # which is required for the staging ring's offset/watermark
         # state machine to advance correctly.
         shard_idx = bootstrap_room % len(self.transfer_queues)
-        self.transfer_queues[shard_idx].put(
-            TransferKVChunk(
-                room=bootstrap_room,
-                prefill_kv_indices=kv_indices,
-                index_slice=index_slice,
-                is_last_chunk=is_last_chunk,
-                chunk_id=chunk_id,
-                prefill_aux_index=aux_index,
-                state_indices=state_indices,
-            )
+        queued_chunk = TransferKVChunk(
+            room=bootstrap_room,
+            prefill_kv_indices=kv_indices,
+            index_slice=index_slice,
+            is_last_chunk=is_last_chunk,
+            chunk_id=chunk_id,
+            prefill_aux_index=aux_index,
+            state_indices=state_indices,
         )
+        if _TIMING_PROFILE:
+            queued_chunk._timing_enqueued = time.perf_counter()
+        self.transfer_queues[shard_idx].put(queued_chunk)
         return None
 
     def update_transfer_status(self):
@@ -3464,6 +3551,12 @@ class NixlKVSender(CommonKVSender):
             self._transfer_metric.transfer_latency_s = (
                 time.perf_counter() - self._transfer_start_time
             )
+            if _TIMING_PROFILE:
+                logger.info(
+                    "[NIXL_TIMING_OBSERVED] room=%s total_ms=%.3f",
+                    self.bootstrap_room,
+                    self._transfer_metric.transfer_latency_s * 1000,
+                )
         return status
 
     def clear(self) -> None:
@@ -3541,6 +3634,24 @@ class NixlKVReceiver(CommonKVReceiver):
         super().__init__(mgr, bootstrap_addr, bootstrap_room)
         self.init_time = None
         self._completion_gate_blocked = False
+
+    def _uses_tp1_staging(self) -> bool:
+        return bool(
+            self.kv_mgr.get_bootstrap_transfer_capabilities()
+            and self.prefill_info.attn_tp_size == self.kv_mgr.attn_tp_size == 1
+            and self.bootstrap_infos
+            and all(
+                "nixl_tp1_staging_v1" in info.get("transfer_capabilities", [])
+                for info in self.bootstrap_infos
+            )
+        )
+
+    def init(self, prefill_dp_rank: int):
+        super().init(prefill_dp_rank)
+        if self.conclude_state != KVPoll.Failed and self._uses_tp1_staging():
+            # Decode's completion gate must wait for the scatter, just as for
+            # heterogeneous TP. This is enabled only after peer negotiation.
+            self.require_staging = True
 
     def send_metadata(
         self,
@@ -3720,6 +3831,7 @@ class NixlKVReceiver(CommonKVReceiver):
                             f"{len(self.kv_mgr.kv_args.kv_layer_ids)}I",
                             *self.kv_mgr.kv_args.kv_layer_ids,
                         ),
+                        b"1" if self._uses_tp1_staging() else b"0",
                     ]
                 )
 
