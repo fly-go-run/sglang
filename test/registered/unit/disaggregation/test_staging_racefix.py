@@ -112,6 +112,7 @@ class TestStagingRaceFix(CustomTestCase):
 
     def test_sender_skips_done_destination_without_second_post(self):
         mgr = object.__new__(NixlKVManager)
+        mgr.transfer_source_rank = 0
         mgr._staging_ctx = PrefillStagingContext(
             invariant_counters=StagingInvariantCounters()
         )
@@ -156,6 +157,7 @@ class TestStagingRaceFix(CustomTestCase):
     def test_deferred_early_chunk_fences_last_chunk_room_completion(self):
         room = 41
         mgr = object.__new__(NixlKVManager)
+        mgr.transfer_source_rank = 0
         mgr.disaggregation_mode = DisaggregationMode.PREFILL
         mgr.enable_staging = True
         mgr.kv_buffer_tensors = object()

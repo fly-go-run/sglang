@@ -9,7 +9,6 @@ protocol code is at the bottom.
 from __future__ import annotations
 
 import dataclasses
-from collections import deque
 import logging
 import os
 import random
@@ -17,6 +16,7 @@ import signal
 import struct
 import threading
 import time
+from collections import deque
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import torch
@@ -716,9 +716,7 @@ class DecodeStagingHandler:
                     entry.target_pending = pending
                     if pending is False:
                         freed = sum(
-                            1
-                            for a in entry.alloc_ids
-                            if self.staging_allocator.free(a)
+                            1 for a in entry.alloc_ids if self.staging_allocator.free(a)
                         )
                         del self._deferred_reclaims[room]
                         freed_rooms.append((room, entry, freed))
@@ -814,8 +812,10 @@ class DecodeStagingHandler:
             return False
         backends = getattr(agent, "backends", None)
         if isinstance(backends, dict) and backends:
-            backend = "UCX" if "UCX" in backends else (
-                next(iter(backends)) if len(backends) == 1 else None
+            backend = (
+                "UCX"
+                if "UCX" in backends
+                else (next(iter(backends)) if len(backends) == 1 else None)
             )
         else:
             backend = "UCX"
@@ -1668,11 +1668,15 @@ class PrefillStagingStrategy:
     """
 
     def __init__(self, kv_manager, staging_buffer):
+        from sglang.srt.disaggregation.common.staging_buffer import staging_grid_tokens
+
         self.kv_manager = kv_manager
         self.staging_buffer = staging_buffer
         page_size = kv_manager.kv_buffer_tensors["page_size"]
-        cps = kv_manager.server_args.chunked_prefill_size or 8192
-        self.full_chunk_pages = max(1, cps // page_size)
+        self.full_chunk_pages = (
+            staging_grid_tokens(kv_manager.server_args.chunked_prefill_size, page_size)
+            // page_size
+        )
 
     def check_ready(
         self,
@@ -2057,6 +2061,7 @@ def _staging_socket(prefetch_sockets: dict, endpoint: str, dst_port: int):
     """Return the cached PUSH socket for a decode endpoint (call under
     _STAGING_SOCKET_LOCK)."""
     import zmq
+
     from sglang.srt.utils.network import NetworkAddress
 
     na = NetworkAddress(endpoint, dst_port)
@@ -2119,13 +2124,10 @@ def prefetch_staging_reqs(
     Called from the scheduler right after batch formation, so that decode
     allocates staging during the GPU forward pass.
     """
-    import zmq
-
-    from sglang.srt.utils.network import NetworkAddress
+    from sglang.srt.disaggregation.common.staging_buffer import staging_grid_tokens
 
     page_size = kv_buffer_tensors["page_size"]
-    cps = chunked_prefill_size or 8192
-    full_chunk_pages = max(1, cps // page_size)
+    full_chunk_pages = staging_grid_tokens(chunked_prefill_size, page_size) // page_size
 
     for session_id, tinfo in transfer_infos[room].items():
         # mooncake exposes is_dummy as a dataclass bool field, NIXL exposes it
