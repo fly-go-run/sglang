@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from functools import cache, partial
 from typing import Iterable, Optional, Tuple
 
@@ -147,6 +148,74 @@ def _logical_linear_weight_shape(
     return (logical_numel,)
 
 
+def _dflash_draft_lm_head_mode() -> str:
+    return os.environ.get("SGLANG_DFLASH_DRAFT_LM_HEAD_DTYPE", "").strip().lower()
+
+
+def prepare_dflash_draft_lm_head(lm_head: nn.Module) -> None:
+    """Pre-quantize a draft-only copy of target lm_head.weight outside CUDA graph capture."""
+    mode = _dflash_draft_lm_head_mode()
+    if mode not in ("nvfp4", "mxfp8"):
+        return
+    weight = getattr(lm_head, "weight", None)
+    if weight is None or not weight.is_cuda or weight.dtype != torch.bfloat16:
+        return
+    tp = getattr(lm_head, "tp_size", 1) == 1
+    num_org = (
+        int(lm_head.org_vocab_size)
+        if tp and hasattr(lm_head, "org_vocab_size")
+        else int(lm_head.shard_indices.num_org_elements)
+        if hasattr(lm_head, "shard_indices")
+        else int(weight.shape[0])
+    )
+    k = int(weight.shape[1])
+    if num_org % 128 != 0 or k % 32 != 0:
+        logger.warning(
+            "DFLASH draft lm_head quant (%s) skipped: shape=(%d, %d) incompatible.",
+            mode,
+            num_org,
+            k,
+        )
+        return
+    cache = getattr(lm_head, "_dflash_quant_cache", None)
+    if cache is not None and cache[0] == mode and cache[1] == num_org:
+        return
+    import flashinfer
+
+    w = weight[:num_org].contiguous()
+    if mode == "nvfp4":
+        w_amax = w.abs().amax().float().clamp_(min=1e-6)
+        w_gsf = (448.0 * 6.0) / w_amax
+        cfg = flashinfer.NVFP44Over6Config(
+            err_mode=flashinfer.NVFP44Over6ErrMode.MSE
+        )
+        w_fp4, w_sf = flashinfer.nvfp4_quantize(w, w_gsf, nvfp4_4over6=cfg)
+        w_alpha = (1.0 / w_gsf).reshape(1)
+        mb = (w_fp4.numel() + w_sf.numel()) / 1e6
+        lm_head._dflash_quant_cache = (mode, num_org, (w_fp4, w_sf, w_alpha))
+        logger.warning(
+            "DFLASH draft lm_head ready: mode=nvfp4_w4a16 (4over6-mse, cute-dsl-native), "
+            "rows=%d, hidden=%d, cache=%.1f MB (target BF16 untouched)",
+            num_org,
+            k,
+            mb,
+        )
+    elif mode == "mxfp8":
+        w_q, w_sf = flashinfer.mxfp8_quantize(w, is_sf_swizzled_layout=False)
+        w_sf = flashinfer.block_scale_interleave(
+            w_sf.view(torch.uint8).reshape(num_org, k // 32).contiguous()
+        ).contiguous()
+        mb = (w_q.numel() + w_sf.numel()) / 1e6
+        lm_head._dflash_quant_cache = (mode, num_org, (w_q.t(), w_sf))
+        logger.warning(
+            "DFLASH draft lm_head ready: mode=mxfp8 (b12x), "
+            "rows=%d, hidden=%d, cache=%.1f MB (target BF16 untouched)",
+            num_org,
+            k,
+            mb,
+        )
+
+
 def _project_candidate_logits(
     hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int, use_quant_head: bool
 ) -> torch.Tensor:
@@ -154,6 +223,47 @@ def _project_candidate_logits(
     if not use_quant_head:
         weight = lm_head.weight
         h = hidden.to(weight.dtype)
+        mode = _dflash_draft_lm_head_mode()
+        if (
+            mode in ("nvfp4", "mxfp8")
+            and h.is_cuda
+            and h.dim() == 2
+            and h.shape[0] > 0
+            and weight.dtype == torch.bfloat16
+            and num_org % 128 == 0
+            and weight.shape[1] % 32 == 0
+        ):
+            cache = getattr(lm_head, "_dflash_quant_cache", None)
+            if cache is None or cache[0] != mode or cache[1] != num_org:
+                prepare_dflash_draft_lm_head(lm_head)
+                cache = getattr(lm_head, "_dflash_quant_cache", None)
+            if cache is not None and cache[0] == mode and cache[1] == num_org:
+                import flashinfer
+
+                hc = h.contiguous()
+                if mode == "nvfp4":
+                    w_fp4, w_sf, w_alpha = cache[2]
+                    return flashinfer.mm_bf16_fp4(
+                        hc,
+                        w_fp4,
+                        w_sf,
+                        w_alpha,
+                        backend="cute-dsl-native",
+                        out_dtype=torch.bfloat16,
+                    )
+                if mode == "mxfp8":
+                    w_q_t, w_sf = cache[2]
+                    h_q, h_sf = flashinfer.mxfp8_quantize(
+                        hc, is_sf_swizzled_layout=True
+                    )
+                    return flashinfer.mm_mxfp8(
+                        h_q,
+                        w_q_t,
+                        h_sf,
+                        w_sf,
+                        out_dtype=torch.bfloat16,
+                        backend="b12x",
+                    )
         if _muse_gfx95_like and not _is_gfx95 and h.dim() == 2:
             # gfx1250: hipBLASLt is slow at these widths; the split-K head GEMM
             # (BF16 out) is bandwidth-bound.
