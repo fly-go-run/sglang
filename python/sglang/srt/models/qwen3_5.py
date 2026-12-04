@@ -182,6 +182,8 @@ _gdn_use_alt_stream = _is_cuda or (
 _qknorm_use_alt_stream = _is_cuda or (
     get_bool_env_var("SGLANG_QK_NORM_ALT_STREAM", "False") and _hip_use_alt_stream
 )
+import os as _os_gdn_opt
+_opt_gdn_fusion = _os_gdn_opt.environ.get("SGLANG_OPT_GDN_FUSION", "0") == "1"
 _gdn_decode_fused_proj_conv = (
     _is_cuda and envs.SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV.get()
 )
@@ -1000,12 +1002,20 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         use_strided_prefill_z = False
         packed_verify = False
+        replayssm_strided_verify = False
         if forward_batch.forward_mode.is_target_verify():
             from sglang.srt.model_executor.forward_context import get_attn_backend
 
             backend = get_attn_backend()
             backend = getattr(backend, "linear_attn_backend", backend)
             packed_verify = getattr(backend, "supports_packed_verify", False)
+            if _opt_gdn_fusion:
+                sp = getattr(backend, "state_pool", None)
+                replayssm_strided_verify = bool(
+                    getattr(sp, "enable_linear_replayssm_spec", False)
+                    and not getattr(sp, "replayssm_spec_fold", False)
+                    and not getattr(sp, "replayssm_is_kda", False)
+                )
         use_fused_proj_conv = (
             _gdn_decode_fused_proj_conv
             and not (_is_xpu and get_exec().mamba.linear_attn_backend == "intel_xpu")
@@ -1032,9 +1042,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 num_v_heads_tp = triton.cdiv(self.num_v_heads, self.attn_tp_size)
             # The strided views feed only prefill GDN; DP-relabeled decode rows
             # run the decode kernels, so pick the layout from the logical mode.
-            use_strided_prefill_z = (
-                _is_cuda or _is_hip
-            ) and forward_batch.logical_forward_mode.is_extend_without_speculative()
+            use_strided_prefill_z = (_is_cuda or _is_hip) and (
+                forward_batch.logical_forward_mode.is_extend_without_speculative()
+                or replayssm_strided_verify
+            )
             split_fn = (
                 qwen3_5_gdn_prefill_projection_views
                 if use_strided_prefill_z

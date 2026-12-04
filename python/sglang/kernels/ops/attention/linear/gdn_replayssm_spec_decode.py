@@ -44,7 +44,11 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
+import os
+from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.srt.utils import is_gfx95_supported
+
+_OPT_GDN_FUSION = os.environ.get("SGLANG_OPT_GDN_FUSION", "0") == "1"
 
 _IS_GFX95 = is_gfx95_supported()
 
@@ -114,6 +118,7 @@ def gdn_replayssm_spec_circular_kernel(
     STRIDE_WP: tl.constexpr = 1,
     STRIDE_CB: tl.constexpr = 1,
     STRIDE_FL: tl.constexpr = 1,
+    USE_GDC: tl.constexpr = False,
 ):
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
@@ -145,21 +150,34 @@ def gdn_replayssm_spec_circular_kernel(
 
     if IS_FLUSH:
         if state_idx <= NULL_BLOCK_ID:
+            if USE_GDC:
+                tl.extra.cuda.gdc_wait()
+                tl.extra.cuda.gdc_launch_dependents()
             return
         b_is_flush = tl.load(is_flush_flags + replay_idx * STRIDE_FL) != 0
         if not b_is_flush:
+            if USE_GDC:
+                tl.extra.cuda.gdc_wait()
+                tl.extra.cuda.gdc_launch_dependents()
             return
     else:
         if state_idx <= NULL_BLOCK_ID:
+            if USE_GDC:
+                tl.extra.cuda.gdc_wait()
             full_mask = (o_s < spec_len)[:, None] & mask_v[None, :]
             tl.store(
                 p_o,
                 tl.zeros([BS, BV], dtype=tl.float32).to(p_o.dtype.element_ty),
                 mask=full_mask,
             )
+            if USE_GDC:
+                tl.extra.cuda.gdc_launch_dependents()
             return
         b_is_flush = tl.load(is_flush_flags + replay_idx * STRIDE_FL) != 0
         if b_is_flush:
+            if USE_GDC:
+                tl.extra.cuda.gdc_wait()
+                tl.extra.cuda.gdc_launch_dependents()
             return
 
     b_write_pos = tl.load(write_pos + replay_idx * STRIDE_WP).to(tl.int64)
@@ -197,6 +215,9 @@ def gdn_replayssm_spec_circular_kernel(
     beta_s = tl.where(mask_s, 1.0 / (1.0 + tl.exp(-b_s)), 0.0)
     G_s = tl.cumsum(g_s, axis=0)
     expG_s = tl.exp(G_s)
+
+    if USE_GDC:
+        tl.extra.cuda.gdc_wait()
 
     if USE_QK_L2NORM_IN_KERNEL:
         qnorm_acc = tl.zeros([BS], dtype=tl.float32)
@@ -453,6 +474,8 @@ def gdn_replayssm_spec_circular_kernel(
     O_tile = expG_s[None, :] * hw_q + DF
 
     tl.store(p_o, tl.trans(O_tile).to(p_o.dtype.element_ty), mask=out_mask)
+    if USE_GDC:
+        tl.extra.cuda.gdc_launch_dependents()
 
     # ------------------------------------------------------------------
     # write speculative d / raw-v / g / beta at circular positions (phys_spec).
@@ -1075,6 +1098,11 @@ def _launch_gdn_spec(
         STRIDE_WP=write_pos.stride(0),
         STRIDE_CB=cache_base.stride(0),
         STRIDE_FL=is_flush.stride(0),
+        **(
+            {"USE_GDC": True, "launch_pdl": True}
+            if (_OPT_GDN_FUSION and is_arch_support_pdl())
+            else {}
+        ),
     )
 
 
@@ -1209,6 +1237,13 @@ def gdn_replayssm_spec_decode(
         and v.shape[-1] == 128
     ):
         block_v, num_stages = 128, 1
+    elif (
+        _OPT_GDN_FUSION
+        and batch_size <= 8
+        and q.shape[-1] == 128
+        and v.shape[-1] == 128
+    ):
+        block_v, num_warps, num_stages, nk, bs_min = 32, 4, 1, 1, 8
     if is_flush.dtype != torch.int8:
         is_flush = is_flush.to(torch.int8)
 
