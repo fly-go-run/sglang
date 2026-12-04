@@ -1,3 +1,5 @@
+import logging
+import os
 from functools import lru_cache
 from typing import Optional
 
@@ -6,7 +8,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.kernels.ops.gemm.hc_mix import (
+    fused_hc_mix,
+    fused_hc_mix_2k,
+    fused_hc_mix_supported,
+)
 from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_supported,
     flydsl_hc_mix_weights_supported,
@@ -15,6 +21,12 @@ from sglang.srt.layers.hc_mix_flydsl import (
 from sglang.srt.utils import is_npu
 
 _is_npu = is_npu()
+_logger = logging.getLogger(__name__)
+_hc_mix_pingpong_counter = 0
+
+
+def _opt_mhc_fusion_enabled() -> bool:
+    return os.environ.get("SGLANG_OPT_MHC_FUSION", "").strip() == "1"
 
 
 @lru_cache(None)
@@ -152,6 +164,28 @@ class GatedResidual(nn.Module):
             self._mix_flydsl_weights = None
             self._mix_flydsl_weight_key = None
 
+        self._opt_mhc_2048_ok = (
+            _opt_mhc_fusion_enabled()
+            and use_mix
+            and not _is_npu
+            and torch.cuda.is_available()
+            and self.hc_count == 4
+            and self.hidden_size == 2048
+            and config.hc_lowrank == 256
+            and config.hc_per_branch_norm
+            and config.params_dtype == torch.bfloat16
+        )
+        self._up_permuted = False
+        self._pingpong_slot: Optional[int] = None
+        if self._opt_mhc_2048_ok and use_combine:
+            global _hc_mix_pingpong_counter
+            self._pingpong_slot = _hc_mix_pingpong_counter & 1
+            if _hc_mix_pingpong_counter == 0:
+                _logger.warning(
+                    "mHC fusion enabled (SGLANG_OPT_MHC_FUSION=1): 2-kernel split-K mix + fused combine_gate + fused combine_apply_norm_2048"
+                )
+            _hc_mix_pingpong_counter += 1
+
         self._gate_stream = None
         if use_combine:
             self.block_inject_weight = nn.Linear(
@@ -200,6 +234,26 @@ class GatedResidual(nn.Module):
             ).mean(dim=-2)
             return output
 
+        def _mix_compute_perm(
+            hyper_input_normed: torch.Tensor,
+            input_mix_weight_down: torch.Tensor,
+            input_mix_weight_up_perm: torch.Tensor,
+            hc: int,
+            hs: int,
+        ) -> torch.Tensor:
+            input_mix_weight = F.silu(
+                F.linear(hyper_input_normed, input_mix_weight_down) / hc
+            )
+            input_mix_weight = F.linear(input_mix_weight, input_mix_weight_up_perm)
+            input_mix_weight = torch.sigmoid(input_mix_weight)
+            input_mix_weight = input_mix_weight.unflatten(-1, (hs, hc)).transpose(
+                -1, -2
+            )
+            output = (
+                input_mix_weight * hyper_input_normed.unflatten(-1, (hc, hs))
+            ).mean(dim=-2)
+            return output
+
         def _combine_compute(
             block_output: torch.Tensor,
             residual: torch.Tensor,
@@ -224,6 +278,7 @@ class GatedResidual(nn.Module):
         # TODO: Re-enable after both fresh-cache and cached-restart tests pass
         # on NPU with compatible dependencies.
         self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
+        self._mix_compute_perm = torch.compile(_mix_compute_perm, disable=_is_npu)
         self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
 
     def _flydsl_mix_ok(self) -> bool:
@@ -257,7 +312,39 @@ class GatedResidual(nn.Module):
             hyper_input_normed = self.hc_norm(
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
-        if _is_npu:
+        if self._opt_mhc_2048_ok and not self._up_permuted:
+            w = self.input_mix_weight_up.weight.data
+            w.copy_(
+                w.view(self.hc_count, self.hidden_size, -1)
+                .transpose(0, 1)
+                .contiguous()
+                .view_as(w)
+            )
+            self._up_permuted = True
+        opt_gates = None
+        if (
+            self._opt_mhc_2048_ok
+            and fused_hc_mix_supported(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+            )
+        ):
+            inject_w = (
+                self.block_inject_weight.weight
+                if hasattr(self, "block_inject_weight")
+                else None
+            )
+            mixed_input, opt_gates = fused_hc_mix_2k(
+                hyper_input_normed,
+                self.input_mix_weight_down.weight,
+                self.input_mix_weight_up.weight,
+                self.hc_count,
+                self.hidden_size,
+                inject_w=inject_w,
+                pingpong_slot=self._pingpong_slot,
+            )
+        elif _is_npu:
             from sgl_kernel_npu.operators.hyper_conn import hc_mix
 
             mixed_input = hc_mix(
@@ -314,14 +401,15 @@ class GatedResidual(nn.Module):
                 self.hidden_size,
             ).to(self.params_dtype)
         else:
-            mixed_input = self._mix_compute(
+            mix_fn = self._mix_compute_perm if self._up_permuted else self._mix_compute
+            mixed_input = mix_fn(
                 hyper_input_normed,
                 self.input_mix_weight_down.weight,
                 self.input_mix_weight_up.weight,
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
-        partials = None
+        partials = opt_gates
         stream = self._gate_stream
         if (
             stream is not None
@@ -352,6 +440,33 @@ class GatedResidual(nn.Module):
         """
         hyper_input, _, partials = residuals
         if (
+            self._opt_mhc_2048_ok
+            and partials is not None
+            and partials.dim() == 2
+            and block_output.dtype == torch.bfloat16
+        ):
+            if (
+                next_norm is not None
+                and next_norm.group_size == self.hidden_size
+                and next_norm.weight.dtype == torch.bfloat16
+            ):
+                from sglang.kernels.ops.elementwise.hc_combine_decode import (
+                    hc_combine_apply_norm_2048,
+                )
+
+                return hc_combine_apply_norm_2048(
+                    block_output,
+                    hyper_input,
+                    partials,
+                    next_norm.weight,
+                    next_norm.variance_epsilon,
+                )
+            from sglang.kernels.ops.elementwise.hc_combine_decode import (
+                hc_combine_apply_2048,
+            )
+
+            return hc_combine_apply_2048(block_output, hyper_input, partials), None
+        if (
             partials is not None
             and next_norm is not None
             and next_norm.group_size == self.hidden_size
@@ -380,6 +495,17 @@ class GatedResidual(nn.Module):
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
+        if (
+            self._opt_mhc_2048_ok
+            and partials is not None
+            and partials.dim() == 2
+            and block_output.dtype == torch.bfloat16
+        ):
+            from sglang.kernels.ops.elementwise.hc_combine_decode import (
+                hc_combine_apply_2048,
+            )
+
+            return hc_combine_apply_2048(block_output, hyper_input, partials)
         if partials is not None:
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply,

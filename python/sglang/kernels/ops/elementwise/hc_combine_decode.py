@@ -18,6 +18,8 @@ def _jit_module():
             ("gate", "HcCombineDecode::gate"),
             ("apply", "HcCombineDecode::apply"),
             ("apply_norm", "HcCombineNormDecode<2>::run"),
+            ("apply_2048", "HcCombineGate2048::apply"),
+            ("apply_norm_2048", "HcCombineGate2048::apply_norm"),
         ],
     )
 
@@ -49,5 +51,28 @@ def hc_combine_apply_norm(
     normalized = torch.empty_like(residual)
     _jit_module().apply_norm(
         block, residual, partials, weight, combined, normalized, eps
+    )
+    return combined, normalized
+
+
+def hc_combine_apply_2048(
+    block: torch.Tensor, residual: torch.Tensor, gates: torch.Tensor
+) -> torch.Tensor:
+    combined = torch.empty_like(residual)
+    _jit_module().apply_2048(block, residual, gates, combined)
+    return combined
+
+
+def hc_combine_apply_norm_2048(
+    block: torch.Tensor,
+    residual: torch.Tensor,
+    gates: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    combined = torch.empty_like(residual)
+    normalized = torch.empty_like(residual)
+    _jit_module().apply_norm_2048(
+        block, residual, gates, weight, combined, normalized, eps
     )
     return combined, normalized

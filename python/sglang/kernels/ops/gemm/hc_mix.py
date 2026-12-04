@@ -223,3 +223,250 @@ def fused_hc_mix(
         num_warps=8,
     )
     return out
+
+
+@triton.jit
+def _hc_mix_down_gate_kernel(
+    x_ptr,
+    w_down_ptr,
+    inject_w_ptr,
+    out_ptr,
+    K: tl.constexpr,
+    LOWRANK: tl.constexpr,
+    N_OUT: tl.constexpr,
+    HC: tl.constexpr,
+    num_rows,
+    ROWS: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    HAS_GATE: tl.constexpr,
+):
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    offs_m = tl.arange(0, ROWS)
+    mask_m = offs_m < num_rows
+    n_base = pid_n * BLOCK_N
+    offs_n_local = tl.arange(0, BLOCK_N)
+    offs_n = n_base + offs_n_local
+    k_per_split = K // SPLIT_K
+    k_start = pid_k * k_per_split
+    acc = tl.zeros((ROWS, BLOCK_N), dtype=tl.float32)
+
+    if HAS_GATE and n_base >= LOWRANK:
+        mask_c = offs_n_local < HC
+        for k0 in range(0, k_per_split, BLOCK_K):
+            offs_k = k_start + k0 + tl.arange(0, BLOCK_K)
+            x = tl.load(
+                x_ptr + offs_m[:, None] * K + offs_k[None, :],
+                mask=mask_m[:, None],
+                other=0.0,
+            )
+            w = tl.load(
+                inject_w_ptr + offs_n_local[:, None] * K + offs_k[None, :],
+                mask=mask_c[:, None],
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            acc = tl.dot(x, tl.trans(w), acc)
+        tl.atomic_add(
+            out_ptr + offs_m[:, None] * N_OUT + offs_n[None, :],
+            acc,
+            mask=mask_m[:, None] & mask_c[None, :],
+            sem="relaxed",
+            scope="gpu",
+        )
+    else:
+        for k0 in range(0, k_per_split, BLOCK_K):
+            offs_k = k_start + k0 + tl.arange(0, BLOCK_K)
+            x = tl.load(
+                x_ptr + offs_m[:, None] * K + offs_k[None, :],
+                mask=mask_m[:, None],
+                other=0.0,
+            )
+            w = tl.load(
+                w_down_ptr + offs_n[:, None] * K + offs_k[None, :],
+                eviction_policy="evict_first",
+            )
+            acc = tl.dot(x, tl.trans(w), acc)
+        tl.atomic_add(
+            out_ptr + offs_m[:, None] * N_OUT + offs_n[None, :],
+            acc,
+            mask=mask_m[:, None],
+            sem="relaxed",
+            scope="gpu",
+        )
+
+
+@triton.jit
+def _hc_mix_up_clear_kernel(
+    t_raw_ptr,
+    clear_ptr,
+    w_up_perm_ptr,
+    x_ptr,
+    out_ptr,
+    gate_ptr,
+    HS: tl.constexpr,
+    LOWRANK: tl.constexpr,
+    N_OUT: tl.constexpr,
+    num_rows,
+    inv_hc,
+    ROWS: tl.constexpr,
+    HC: tl.constexpr,
+    BLOCK_J: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    HAS_GATE: tl.constexpr,
+    DO_CLEAR: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs_m = tl.arange(0, ROWS)
+    mask_m = offs_m < num_rows
+    offs_j = pid * BLOCK_J + tl.arange(0, BLOCK_J)
+    offs_g = tl.arange(0, HC)
+    offs_jg = pid * (BLOCK_J * HC) + tl.arange(0, BLOCK_J * HC)
+
+    if DO_CLEAR:
+        z_start = pid * 128
+        if z_start < ROWS * N_OUT:
+            offs_z = z_start + tl.arange(0, 128)
+            tl.store(clear_ptr + offs_z, 0.0, mask=offs_z < ROWS * N_OUT)
+
+    if HAS_GATE and pid == 0:
+        offs_c = tl.arange(0, HC)
+        g = tl.load(
+            t_raw_ptr + offs_m[:, None] * N_OUT + (LOWRANK + offs_c)[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        )
+        tl.store(
+            gate_ptr + offs_m[:, None] * HC + offs_c[None, :],
+            2.0 * tl.sigmoid(g * inv_hc),
+            mask=mask_m[:, None],
+        )
+
+    acc = tl.zeros((ROWS, BLOCK_J * HC), dtype=tl.float32)
+    for r0 in tl.static_range(0, LOWRANK, BLOCK_R):
+        offs_r = r0 + tl.arange(0, BLOCK_R)
+        a = tl.load(t_raw_ptr + offs_m[:, None] * N_OUT + offs_r[None, :]) * inv_hc
+        t = (a * tl.sigmoid(a)).to(x_ptr.dtype.element_ty)
+        w = tl.load(
+            w_up_perm_ptr + offs_jg[:, None] * LOWRANK + offs_r[None, :],
+            eviction_policy="evict_first",
+        )
+        acc = tl.dot(t, tl.trans(w), acc)
+
+    gate = tl.sigmoid(tl.reshape(acc, (ROWS, BLOCK_J, HC)))
+    xg = tl.load(
+        x_ptr
+        + offs_m[:, None, None] * (HC * HS)
+        + offs_g[None, :, None] * HS
+        + offs_j[None, None, :],
+        mask=mask_m[:, None, None],
+        other=0.0,
+    ).to(tl.float32)
+    out = tl.sum(gate * tl.trans(xg, (0, 2, 1)), axis=2) * inv_hc
+    tl.store(
+        out_ptr + offs_m[:, None] * HS + offs_j[None, :],
+        out.to(out_ptr.dtype.element_ty),
+        mask=mask_m[:, None],
+    )
+
+
+_t_pair_cache = {}
+
+
+def _get_t_buffers(device: torch.device):
+    bufs = _t_pair_cache.get(device)
+    if bufs is None:
+        # 2 ping-pong buffers for even-count combine layers + 1 standalone for final mixer
+        bufs = (
+            torch.zeros((16, 272), dtype=torch.float32, device=device),
+            torch.zeros((16, 272), dtype=torch.float32, device=device),
+            torch.zeros((16, 272), dtype=torch.float32, device=device),
+        )
+        _t_pair_cache[device] = bufs
+    return bufs
+
+
+def fused_hc_mix_2k(
+    hyper_input_normed: torch.Tensor,
+    w_down: torch.Tensor,
+    w_up_perm: torch.Tensor,
+    hc: int,
+    hs: int,
+    inject_w: torch.Tensor | None = None,
+    pingpong_slot: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Two-kernel split-K HC mix (HC=4, HS=2048, LOWRANK=256) with optional fused combine gate."""
+    rows, k = hyper_input_normed.shape
+    lowrank = w_down.shape[0]
+    device = hyper_input_normed.device
+    out = torch.empty((rows, hs), dtype=hyper_input_normed.dtype, device=device)
+    if rows == 0:
+        gate = (
+            torch.empty((0, hc), dtype=torch.float32, device=device)
+            if inject_w is not None
+            else None
+        )
+        return out, gate
+
+    b0, b1, b_single = _get_t_buffers(device)
+    if pingpong_slot is not None:
+        cur = b0 if pingpong_slot == 0 else b1
+        nxt = b1 if pingpong_slot == 0 else b0
+        do_clear = True
+    else:
+        b_single.zero_()
+        cur = b_single
+        nxt = b_single
+        do_clear = False
+
+    has_gate = inject_w is not None
+    gate_out = (
+        torch.empty((rows, hc), dtype=torch.float32, device=device)
+        if has_gate
+        else cur
+    )
+    inject_ptr = inject_w if has_gate else w_down
+    grid_n = (lowrank // 16) + (1 if has_gate else 0)
+
+    _hc_mix_down_gate_kernel[(grid_n, 16)](
+        hyper_input_normed,
+        w_down,
+        inject_ptr,
+        cur,
+        K=k,
+        LOWRANK=lowrank,
+        N_OUT=272,
+        HC=hc,
+        num_rows=rows,
+        ROWS=16,
+        BLOCK_N=16,
+        BLOCK_K=128,
+        SPLIT_K=16,
+        HAS_GATE=has_gate,
+        num_warps=2,
+        num_stages=3,
+    )
+    _hc_mix_up_clear_kernel[(hs // 8,)](
+        cur,
+        nxt,
+        w_up_perm,
+        hyper_input_normed,
+        out,
+        gate_out,
+        HS=hs,
+        LOWRANK=lowrank,
+        N_OUT=272,
+        num_rows=rows,
+        inv_hc=1.0 / hc,
+        ROWS=16,
+        HC=hc,
+        BLOCK_J=8,
+        BLOCK_R=128,
+        HAS_GATE=has_gate,
+        DO_CLEAR=do_clear,
+        num_warps=4,
+        num_stages=2,
+    )
+    return out, (gate_out if has_gate else None)
