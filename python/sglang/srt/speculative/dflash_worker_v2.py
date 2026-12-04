@@ -1261,9 +1261,13 @@ class DFlashWorkerV2(BaseSpecWorker):
             if not head_supported:
                 return _eager("unsupported quantized lm_head")
             self.draft_model.lm_head = lm_head
-            from sglang.srt.models.dflash import prepare_dflash_draft_lm_head
+            from sglang.srt.models.dflash import (
+                prepare_dflash_draft_body,
+                prepare_dflash_draft_lm_head,
+            )
 
             prepare_dflash_draft_lm_head(lm_head)
+            prepare_dflash_draft_body(self.draft_model)
             if self._runtime is not None:
                 sampler = self._runtime.draft_sampler(lm_head)
                 if sampler is not None:

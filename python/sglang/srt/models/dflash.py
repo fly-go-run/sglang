@@ -148,6 +148,165 @@ def _logical_linear_weight_shape(
     return (logical_numel,)
 
 
+def _dflash_draft_body_mode() -> str:
+    return os.environ.get("SGLANG_DFLASH_DRAFT_BODY_DTYPE", "").strip().lower()
+
+
+class _NVFP4W4A16LinearMethod:
+    """Draft-only NVFP4 W4A16 linear method (4/6-MSE + FlashInfer cute-dsl-native)."""
+
+    def __init__(
+        self,
+        w_fp4: torch.Tensor,
+        w_sf: torch.Tensor,
+        w_alpha: torch.Tensor,
+        out_features: int,
+        in_features: int,
+        bf16_fallback: Optional[torch.Tensor] = None,
+    ) -> None:
+        self.w_fp4 = w_fp4
+        self.w_sf = w_sf
+        self.w_alpha = w_alpha
+        self.out_features = int(out_features)
+        self.in_features = int(in_features)
+        self.bf16_fallback = bf16_fallback
+
+    def apply(
+        self,
+        layer: nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        import flashinfer
+
+        orig_shape = x.shape
+        x2d = x.reshape(-1, orig_shape[-1])
+        m = x2d.shape[0]
+        if m == 0:
+            out = x.new_empty((*orig_shape[:-1], self.out_features), dtype=x.dtype)
+            return out
+        if self.bf16_fallback is not None and (m > 128 or (m % 8 != 0 and m != 7)):
+            out = F.linear(x2d.to(self.bf16_fallback.dtype), self.bf16_fallback, bias)
+        else:
+            backend = "cute-dsl-native" if m <= 128 else "cudnn"
+            out = flashinfer.mm_bf16_fp4(
+                x2d.to(torch.bfloat16).contiguous(),
+                self.w_fp4,
+                self.w_sf,
+                self.w_alpha,
+                backend=backend,
+                out_dtype=torch.bfloat16,
+            )
+            if bias is not None:
+                out = out + bias
+        return out.reshape(*orig_shape[:-1], self.out_features)
+
+
+class _NVFP4LinearModule(nn.Module):
+    def __init__(self, method: _NVFP4W4A16LinearMethod) -> None:
+        super().__init__()
+        self._method = method
+        self.in_features = method.in_features
+        self.out_features = method.out_features
+        self.input_size = method.in_features
+        self.output_size = method.out_features
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self._method.apply(self, x, None)
+
+
+def prepare_dflash_draft_body(draft_model: nn.Module) -> None:
+    """Quantize DFlash draft 5-layer linear weights to NVFP4 W4A16 (4/6-MSE) outside capture."""
+    mode = _dflash_draft_body_mode()
+    if mode != "nvfp4":
+        return
+    if getattr(draft_model, "_dflash_body_quantized", False):
+        return
+    import flashinfer
+
+    cfg = flashinfer.NVFP44Over6Config(err_mode=flashinfer.NVFP44Over6ErrMode.MSE)
+    n_quant = 0
+    bf16_bytes = 0
+    fp4_bytes = 0
+    freed_bytes = 0
+
+    def _quant_weight(w: torch.Tensor):
+        w_c = w.detach().contiguous()
+        w_amax = w_c.abs().amax().float().clamp_(min=1e-6)
+        w_gsf = (448.0 * 6.0) / w_amax
+        w_fp4, w_sf = flashinfer.nvfp4_quantize(w_c, w_gsf, nvfp4_4over6=cfg)
+        w_alpha = (1.0 / w_gsf).reshape(1)
+        return w_fp4, w_sf, w_alpha
+
+    # 1) fc projection (keep BF16 fallback for arbitrary prefill lengths M to avoid per-M JIT)
+    fc = getattr(draft_model, "fc", None)
+    if fc is not None and hasattr(fc, "weight") and fc.weight is not None:
+        w = fc.weight
+        if (
+            w.is_cuda
+            and w.dtype == torch.bfloat16
+            and w.dim() == 2
+            and w.shape[0] % 128 == 0
+            and w.shape[1] % 32 == 0
+            and getattr(fc, "bias", None) is None
+        ):
+            w_fp4, w_sf, w_alpha = _quant_weight(w)
+            method = _NVFP4W4A16LinearMethod(
+                w_fp4, w_sf, w_alpha, w.shape[0], w.shape[1], bf16_fallback=w.detach()
+            )
+            if isinstance(fc, nn.Linear):
+                draft_model.fc = _NVFP4LinearModule(method)
+            elif hasattr(fc, "quant_method"):
+                fc.quant_method = method
+            n_quant += 1
+            bf16_bytes += w.numel() * 2
+            fp4_bytes += w_fp4.numel() + w_sf.numel()
+
+    # 2) Transformer layers (decode-only fixed M: free BF16 weights to reclaim VRAM!)
+    layers = getattr(draft_model, "layers", None) or []
+    for layer in layers:
+        for mod in layer.modules():
+            if not hasattr(mod, "quant_method") or not hasattr(mod, "weight"):
+                continue
+            w = getattr(mod, "weight", None)
+            if (
+                w is None
+                or not isinstance(w, torch.Tensor)
+                or not w.is_cuda
+                or w.dtype != torch.bfloat16
+                or w.dim() != 2
+                or w.shape[0] < 512
+                or w.shape[0] % 128 != 0
+                or w.shape[1] % 32 != 0
+                or getattr(mod, "bias", None) is not None
+            ):
+                continue
+            w_fp4, w_sf, w_alpha = _quant_weight(w)
+            mod.quant_method = _NVFP4W4A16LinearMethod(
+                w_fp4, w_sf, w_alpha, w.shape[0], w.shape[1], bf16_fallback=None
+            )
+            orig_b = w.numel() * 2
+            bf16_bytes += orig_b
+            fp4_bytes += w_fp4.numel() + w_sf.numel()
+            freed_bytes += orig_b
+            mod.weight = nn.Parameter(
+                torch.empty((0, 0), dtype=torch.bfloat16, device=w.device),
+                requires_grad=False,
+            )
+            n_quant += 1
+
+    draft_model._dflash_body_quantized = True
+    torch.cuda.empty_cache()
+    logger.warning(
+        "DFLASH draft body ready: mode=nvfp4_w4a16 (4over6-mse, cute-dsl-native), "
+        "layers_quantized=%d, bf16=%.1f MB -> fp4=%.1f MB (net VRAM freed=%.1f MB)",
+        n_quant,
+        bf16_bytes / 1e6,
+        fp4_bytes / 1e6,
+        (freed_bytes - fp4_bytes) / 1e6,
+    )
+
+
 def _dflash_draft_lm_head_mode() -> str:
     return os.environ.get("SGLANG_DFLASH_DRAFT_LM_HEAD_DTYPE", "").strip().lower()
 
@@ -1109,7 +1268,7 @@ class DFlashGroupedConv(nn.Module):
     def prepare(self, hidden_states: torch.Tensor):
         if self._fused_applies(hidden_states):
             weight = self.kernel_projection.weight
-            if rowmajor_gemm_applies(hidden_states, weight):
+            if weight.numel() > 0 and rowmajor_gemm_applies(hidden_states, weight):
                 projection = rowmajor_gemm_partials(hidden_states, weight)
             else:
                 projection = self.kernel_projection(hidden_states)[0]
