@@ -1858,6 +1858,8 @@ class Qwen4ExpLayerExtensionMixin:
             use_mix=True,
             use_combine=True,
         )
+        if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
+            self.mlp._hc_target = self.mlp_hyper_connection
         self.attn_boundary, self.ffn_boundary = _build_qwen4_exp_stages(
             config,
             layer_id,

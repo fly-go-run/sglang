@@ -1,5 +1,23 @@
 from __future__ import annotations
 
+# Optional per-call side-channel for fused Qwen4 Marlin pre-align & deferred combine.
+_MARLIN_OPT_CONTEXT = [None, False]
+
+
+def set_marlin_opt_context(pre_align, no_combine_override: bool = False):
+    _MARLIN_OPT_CONTEXT[0] = pre_align
+    _MARLIN_OPT_CONTEXT[1] = no_combine_override
+
+
+def _pop_marlin_opt_context():
+    pre_align = _MARLIN_OPT_CONTEXT[0]
+    no_combine_override = _MARLIN_OPT_CONTEXT[1]
+    _MARLIN_OPT_CONTEXT[0] = None
+    _MARLIN_OPT_CONTEXT[1] = False
+    return pre_align, no_combine_override
+
+
+
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -91,6 +109,7 @@ def fused_experts_none_to_marlin(
     runner_config: MoeRunnerConfig,
 ) -> StandardCombineInput:
     from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import fused_marlin_moe
+    pre_align, no_combine_override = _pop_marlin_opt_context()
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
     from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
@@ -176,8 +195,11 @@ def fused_experts_none_to_marlin(
         gemm1_alpha=runner_config.gemm1_alpha,
         activation=runner_config.activation,
         is_gated=runner_config.is_gated,
-        no_combine=runner_config.no_combine,
-        no_combine_keep_router_weight=runner_config.no_combine_keep_router_weight,
+        no_combine=runner_config.no_combine or no_combine_override,
+        no_combine_keep_router_weight=runner_config.no_combine_keep_router_weight or no_combine_override,
+        precomputed_sorted_token_ids=pre_align[0] if pre_align is not None else None,
+        precomputed_expert_ids=pre_align[1] if pre_align is not None else None,
+        precomputed_num_tokens_post_padded=pre_align[2] if pre_align is not None else None,
     ).to(hidden_states.dtype)
 
     return StandardCombineInput(

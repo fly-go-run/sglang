@@ -20,6 +20,8 @@ def _jit_module():
             ("apply_norm", "HcCombineNormDecode<2>::run"),
             ("apply_2048", "HcCombineGate2048::apply"),
             ("apply_norm_2048", "HcCombineGate2048::apply_norm"),
+            ("apply_2048_from_moe", "HcCombineGate2048FromMoe::apply"),
+            ("apply_norm_2048_from_moe", "HcCombineGate2048FromMoe::apply_norm"),
         ],
     )
 
@@ -74,5 +76,57 @@ def hc_combine_apply_norm_2048(
     normalized = torch.empty_like(residual)
     _jit_module().apply_norm_2048(
         block, residual, gates, weight, combined, normalized, eps
+    )
+    return combined, normalized
+
+
+def hc_combine_apply_2048_from_moe(
+    routed_per_topk: torch.Tensor,
+    shared_output: torch.Tensor,
+    hidden_states: torch.Tensor,
+    shared_gate_w: torch.Tensor,
+    residual: torch.Tensor,
+    gates: torch.Tensor,
+    routed_scale: float = 1.0,
+) -> torch.Tensor:
+    combined = torch.empty_like(residual)
+    _jit_module().apply_2048_from_moe(
+        routed_per_topk,
+        shared_output,
+        hidden_states,
+        shared_gate_w,
+        residual,
+        gates,
+        combined,
+        float(routed_scale),
+    )
+    return combined
+
+
+def hc_combine_apply_norm_2048_from_moe(
+    routed_per_topk: torch.Tensor,
+    shared_output: torch.Tensor,
+    hidden_states: torch.Tensor,
+    shared_gate_w: torch.Tensor,
+    residual: torch.Tensor,
+    gates: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    routed_scale: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    combined = torch.empty_like(residual)
+    normalized = torch.empty_like(residual)
+    _jit_module().apply_norm_2048_from_moe(
+        routed_per_topk,
+        shared_output,
+        hidden_states,
+        shared_gate_w,
+        residual,
+        gates,
+        weight,
+        combined,
+        normalized,
+        float(routed_scale),
+        float(eps),
     )
     return combined, normalized

@@ -164,6 +164,7 @@ class GatedResidual(nn.Module):
             self._mix_flydsl_weights = None
             self._mix_flydsl_weight_key = None
 
+        self._pending_moe_combine = None
         self._opt_mhc_2048_ok = (
             _opt_mhc_fusion_enabled()
             and use_mix
@@ -439,6 +440,60 @@ class GatedResidual(nn.Module):
         Callers must only pass the norm when no PLE or other update intervenes.
         """
         hyper_input, _, partials = residuals
+        pending = self._pending_moe_combine
+        self._pending_moe_combine = None
+        if (
+            pending is not None
+            and self._opt_mhc_2048_ok
+            and partials is not None
+            and partials.dim() == 2
+        ):
+            routed_per_topk, shared_out, moe_hidden, shared_gate_w, routed_scale = pending
+            if (
+                next_norm is not None
+                and next_norm.group_size == self.hidden_size
+                and next_norm.weight.dtype == torch.bfloat16
+            ):
+                from sglang.kernels.ops.elementwise.hc_combine_decode import (
+                    hc_combine_apply_norm_2048_from_moe,
+                )
+
+                return hc_combine_apply_norm_2048_from_moe(
+                    routed_per_topk,
+                    shared_out,
+                    moe_hidden,
+                    shared_gate_w,
+                    hyper_input,
+                    partials,
+                    next_norm.weight,
+                    next_norm.variance_epsilon,
+                    routed_scale,
+                )
+            from sglang.kernels.ops.elementwise.hc_combine_decode import (
+                hc_combine_apply_2048_from_moe,
+            )
+
+            return (
+                hc_combine_apply_2048_from_moe(
+                    routed_per_topk,
+                    shared_out,
+                    moe_hidden,
+                    shared_gate_w,
+                    hyper_input,
+                    partials,
+                    routed_scale,
+                ),
+                None,
+            )
+        if pending is not None:
+            # Safety fallback if partials were absent: materialize block_output.
+            routed_per_topk, shared_out, moe_hidden, shared_gate_w, routed_scale = pending
+            from sgl_kernel import moe_sum_reduce
+            from sglang.kernels.ops.elementwise.elementwise import fused_gate_sigmoid_mul_add
+
+            block_output = torch.empty_like(shared_out)
+            moe_sum_reduce(routed_per_topk, block_output, routed_scale)
+            fused_gate_sigmoid_mul_add(moe_hidden, shared_gate_w, shared_out, block_output)
         if (
             self._opt_mhc_2048_ok
             and partials is not None
@@ -495,6 +550,36 @@ class GatedResidual(nn.Module):
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
+        pending = self._pending_moe_combine
+        self._pending_moe_combine = None
+        if (
+            pending is not None
+            and self._opt_mhc_2048_ok
+            and partials is not None
+            and partials.dim() == 2
+        ):
+            routed_per_topk, shared_out, moe_hidden, shared_gate_w, routed_scale = pending
+            from sglang.kernels.ops.elementwise.hc_combine_decode import (
+                hc_combine_apply_2048_from_moe,
+            )
+
+            return hc_combine_apply_2048_from_moe(
+                routed_per_topk,
+                shared_out,
+                moe_hidden,
+                shared_gate_w,
+                hyper_input,
+                partials,
+                routed_scale,
+            )
+        if pending is not None:
+            routed_per_topk, shared_out, moe_hidden, shared_gate_w, routed_scale = pending
+            from sgl_kernel import moe_sum_reduce
+            from sglang.kernels.ops.elementwise.elementwise import fused_gate_sigmoid_mul_add
+
+            block_output = torch.empty_like(shared_out)
+            moe_sum_reduce(routed_per_topk, block_output, routed_scale)
+            fused_gate_sigmoid_mul_add(moe_hidden, shared_gate_w, shared_out, block_output)
         if (
             self._opt_mhc_2048_ok
             and partials is not None

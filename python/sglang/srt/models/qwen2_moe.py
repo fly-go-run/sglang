@@ -1,3 +1,6 @@
+import os
+_OPT_MOE_FUSION = os.environ.get("SGLANG_OPT_MOE_FUSION", "0") == "1"
+
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright 2023-2024 SGLang Team
@@ -229,6 +232,26 @@ class Qwen2MoeMLP(nn.Module):
         self,
         x,
     ):
+        if (
+            _OPT_MOE_FUSION
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.ndim == 2
+            and 1 <= x.shape[0] <= 16
+            and x.shape[1] == 2048
+            and x.is_contiguous()
+            and self.gate_up_proj.weight.dtype == torch.bfloat16
+            and self.gate_up_proj.weight.shape == (1024, 2048)
+            and self.gate_up_proj.bias is None
+            and not torch.compiler.is_compiling()
+        ):
+            from sglang.kernels.ops.moe.fused_router_align_qwen4 import (
+                shared_gate_up_silu_qwen4,
+            )
+
+            x = shared_gate_up_silu_qwen4(x, self.gate_up_proj.weight)
+            x, _ = self.down_proj(x)
+            return x
         gate_up, _ = self.gate_up_proj(x)
         if can_run_silu_fp4_quant_fusion(self, gate_up):
             x, _ = self.down_proj(silu_and_mul_fp4_quant(self, gate_up))
@@ -861,6 +884,95 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             shared_output = None
             topk_output = self.topk.empty_topk_output(hidden_states.device)
             final_hidden_states = self.experts(hidden_states, topk_output)
+        elif (
+            _OPT_MOE_FUSION
+            and not defer_finalize
+            and not self.reduce_results
+            and not self.enable_shared_expert_fusion
+            and self.shared_expert is not None
+            and self.shared_expert_gate is not None
+            and use_fused_gate
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_contiguous()
+            and 1 <= num_tokens <= 16
+            and hidden_dim == 2048
+            and self.gate.weight.shape == (256, 2048)
+            and self.gate.weight.dtype == torch.bfloat16
+            and self.topk.topk_config.top_k == 8
+            and self.topk.topk_config.scoring_func == "softmax"
+            and self.topk.topk_config.renormalize
+            and self.topk.topk_config.correction_bias is None
+            and self.experts.runner_backend.is_marlin()
+            and not torch.compiler.is_compiling()
+            and not (
+                get_exec().moe.enable_paged_experts and is_in_breakable_cuda_graph()
+            )
+        ):
+            from sglang.kernels.ops.moe.fused_router_align_qwen4 import (
+                fused_router_topk_align_qwen4,
+            )
+            from sglang.srt.layers.moe.moe_runner.marlin import set_marlin_opt_context
+            from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+            hc_target = getattr(self, "_hc_target", None)
+            use_hc_defer = (
+                hc_target is not None
+                and getattr(hc_target, "_opt_mhc_2048_ok", False)
+            )
+            cfg = self.topk.topk_config
+            rscale = float(cfg.routed_scaling_factor or 1.0)
+            apply_scale = bool(cfg.apply_routed_scaling_factor_on_output)
+
+            # Run critical-path routed MoE on current_stream (zero event wait,
+            # full PDL chain) and tiny ~8 us shared_expert on alt_stream (no clone).
+            use_dual = self.alt_stream is not None and get_is_capture_mode()
+            current_stream = torch.cuda.current_stream() if use_dual else None
+            if use_dual:
+                self.alt_stream.wait_stream(current_stream)
+
+            logits, tw, ti, stid, eid, ntok = fused_router_topk_align_qwen4(
+                hidden_states, self.gate.weight, rscale, apply_scale
+            )
+            topk_output = StandardTopKOutput(
+                topk_weights=tw, topk_ids=ti, router_logits=logits
+            )
+            set_marlin_opt_context((stid, eid, ntok), no_combine_override=use_hc_defer)
+            try:
+                routed_out = self.experts(hidden_states, topk_output)
+            finally:
+                set_marlin_opt_context(None, False)
+
+            if use_dual:
+                hidden_states.record_stream(self.alt_stream)
+                with torch.cuda.stream(self.alt_stream):
+                    shared_output = self._forward_shared_experts(
+                        hidden_states, apply_gate=False
+                    )
+                current_stream.wait_stream(self.alt_stream)
+                shared_output.record_stream(current_stream)
+            else:
+                shared_output = self._forward_shared_experts(
+                    hidden_states, apply_gate=False
+                )
+
+            if use_hc_defer:
+                hc_target._pending_moe_combine = (
+                    routed_out,
+                    shared_output,
+                    hidden_states,
+                    self.shared_expert_gate.weight.squeeze(0),
+                    rscale if not apply_scale else 1.0,
+                )
+                return shared_output.view(num_tokens, hidden_dim)
+
+            fused_gate_sigmoid_mul_add(
+                hidden_states,
+                self.shared_expert_gate.weight.squeeze(),
+                shared_output,
+                routed_out,
+            )
+            return routed_out.view(num_tokens, hidden_dim)
         elif (
             self.alt_stream is not None
             and get_is_capture_mode()

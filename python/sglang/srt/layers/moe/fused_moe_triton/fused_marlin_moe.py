@@ -176,6 +176,9 @@ def fused_marlin_moe(
     is_gated: bool = True,
     no_combine: bool = False,
     no_combine_keep_router_weight: bool = True,
+    precomputed_sorted_token_ids: Optional[torch.Tensor] = None,
+    precomputed_expert_ids: Optional[torch.Tensor] = None,
+    precomputed_num_tokens_post_padded: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -269,6 +272,14 @@ def fused_marlin_moe(
     if global_num_experts == -1:
         global_num_experts = E
     if (
+        precomputed_sorted_token_ids is not None
+        and precomputed_expert_ids is not None
+        and precomputed_num_tokens_post_padded is not None
+    ):
+        sorted_token_ids = precomputed_sorted_token_ids
+        expert_ids = precomputed_expert_ids
+        num_tokens_post_padded = precomputed_num_tokens_post_padded
+    elif (
         M == 1
         and topk <= 32
         and expert_map is None
