@@ -887,13 +887,16 @@ class LogitsProcessor(nn.Module):
             or not hasattr(lm_head, "weight")
         ):
             return None
+        w8_meta = getattr(lm_head, "_target_w8_lmhead", None)
+        w_dtype = w8_meta[3] if w8_meta is not None else lm_head.weight.dtype
+        w_vocab = w8_meta[2][0] if w8_meta is not None else lm_head.weight.shape[0]
         output_dtype = (
             torch.float32
             if self.use_fp32_lm_head or self.use_fp32_lm_head_output
-            else lm_head.weight.dtype
+            else w_dtype
         )
         flat = backing.view(output_dtype).reshape(-1)
-        shape = (hidden_states.shape[0], lm_head.weight.shape[0])
+        shape = (hidden_states.shape[0], w_vocab)
         numel = shape[0] * shape[1]
         if flat.numel() < numel:
             return None
@@ -1427,6 +1430,19 @@ class LogitsProcessor(nn.Module):
             logits = lm_head(hidden_states)
         elif should_apply_lm_head_quant_method(lm_head, quant_method):
             logits = quant_method.apply(lm_head, hidden_states, embedding_bias)
+        elif getattr(lm_head, "_target_w8_lmhead", None) is not None:
+            from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+                target_lm_head_w8_matmul,
+            )
+
+            out_dtype = (
+                torch.float32
+                if self.use_fp32_lm_head or self.use_fp32_lm_head_output
+                else lm_head._target_w8_lmhead[3]
+            )
+            logits = target_lm_head_w8_matmul(
+                hidden_states, lm_head, out=out, out_dtype=out_dtype
+            )
         elif hasattr(lm_head, "weight"):
             # Normal linear layer
             if out is not None and out.shape != (

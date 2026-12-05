@@ -3052,6 +3052,19 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 w8_counts["qsa_o"],
             )
 
+        if self.pp_group.is_last_rank and hasattr(self, "lm_head"):
+            from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+                prepare_target_lm_head_w8,
+                target_lm_head_w8_enabled,
+            )
+
+            if target_lm_head_w8_enabled():
+                from sglang.srt.models.dflash import prepare_dflash_draft_lm_head
+
+                # Pre-quantize draft NVFP4 lm_head first while BF16 weight is intact.
+                prepare_dflash_draft_lm_head(self.lm_head)
+                prepare_target_lm_head_w8(self.lm_head)
+
         return loaded_params
 
     def precompile_kernels_after_loading(self) -> None:

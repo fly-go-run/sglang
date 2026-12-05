@@ -316,6 +316,9 @@ def prepare_dflash_draft_lm_head(lm_head: nn.Module) -> None:
     mode = _dflash_draft_lm_head_mode()
     if mode not in ("nvfp4", "mxfp8"):
         return
+    cache = getattr(lm_head, "_dflash_quant_cache", None)
+    if cache is not None and cache[0] == mode:
+        return
     weight = getattr(lm_head, "weight", None)
     if weight is None or not weight.is_cuda or weight.dtype != torch.bfloat16:
         return
@@ -380,17 +383,20 @@ def _project_candidate_logits(
 ) -> torch.Tensor:
     """Project draft hiddens through the target head, restricted to the org vocab."""
     if not use_quant_head:
+        w8_meta = getattr(lm_head, "_target_w8_lmhead", None)
         weight = lm_head.weight
-        h = hidden.to(weight.dtype)
+        w_dtype = w8_meta[3] if w8_meta is not None else weight.dtype
+        w_k = w8_meta[2][1] if w8_meta is not None else weight.shape[1]
+        h = hidden.to(w_dtype)
         mode = _dflash_draft_lm_head_mode()
         if (
             mode in ("nvfp4", "mxfp8")
             and h.is_cuda
             and h.dim() == 2
             and h.shape[0] > 0
-            and weight.dtype == torch.bfloat16
+            and w_dtype == torch.bfloat16
             and num_org % 128 == 0
-            and weight.shape[1] % 32 == 0
+            and w_k % 32 == 0
         ):
             cache = getattr(lm_head, "_dflash_quant_cache", None)
             if cache is None or cache[0] != mode or cache[1] != num_org:
