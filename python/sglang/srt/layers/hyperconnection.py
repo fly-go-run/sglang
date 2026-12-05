@@ -9,9 +9,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels.ops.gemm.hc_mix import (
+    dequantize_mhc_w8_pair,
     fused_hc_mix,
     fused_hc_mix_2k,
+    fused_hc_mix_2k_w8,
     fused_hc_mix_supported,
+    mhc_w8_mode,
+    quantize_mhc_weight_w8,
 )
 from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_supported,
@@ -177,6 +181,7 @@ class GatedResidual(nn.Module):
             and config.params_dtype == torch.bfloat16
         )
         self._up_permuted = False
+        self._mhc_w8: Optional[tuple] = None
         self._pingpong_slot: Optional[int] = None
         if self._opt_mhc_2048_ok and use_combine:
             global _hc_mix_pingpong_counter
@@ -291,6 +296,58 @@ class GatedResidual(nn.Module):
             )
         return self._mix_flydsl_ok
 
+    def finalize_mhc_w8(self) -> bool:
+        mode = mhc_w8_mode()
+        if (
+            not mode
+            or not self._opt_mhc_2048_ok
+            or self._mhc_w8 is not None
+            or not hasattr(self, "input_mix_weight_down")
+            or not hasattr(self, "input_mix_weight_up")
+        ):
+            return False
+        wd = self.input_mix_weight_down.weight.data
+        wu = self.input_mix_weight_up.weight.data
+        if (
+            not wd.is_cuda
+            or not wu.is_cuda
+            or wd.dtype != torch.bfloat16
+            or wu.dtype != torch.bfloat16
+            or wd.shape != (256, 8192)
+            or wu.shape != (8192, 256)
+        ):
+            return False
+        if not self._up_permuted:
+            wu_perm = (
+                wu.view(self.hc_count, self.hidden_size, -1)
+                .transpose(0, 1)
+                .contiguous()
+                .view_as(wu)
+            )
+            self._up_permuted = True
+        else:
+            wu_perm = wu
+        qmode = "u8_g16" if mode in ("u8_g16", "down_u8_g16") else "i8_g32"
+        wd_q, wd_sT, wd_zT = quantize_mhc_weight_w8(wd, qmode)
+        dev = wd.device
+        if mode == "down_u8_g16":
+            wu_keep = wu_perm.contiguous()
+            self._mhc_w8 = (mode, wd_q, wd_sT, wd_zT, wu_keep, None, None)
+            self.input_mix_weight_down.weight.data = torch.empty(
+                (0,), dtype=torch.bfloat16, device=dev
+            )
+            self.input_mix_weight_up.weight.data = wu_keep
+        else:
+            wu_q, wu_sT, wu_zT = quantize_mhc_weight_w8(wu_perm, qmode)
+            self._mhc_w8 = (mode, wd_q, wd_sT, wd_zT, wu_q, wu_sT, wu_zT)
+            self.input_mix_weight_down.weight.data = torch.empty(
+                (0,), dtype=torch.bfloat16, device=dev
+            )
+            self.input_mix_weight_up.weight.data = torch.empty(
+                (0,), dtype=torch.bfloat16, device=dev
+            )
+        return True
+
     def mix(
         self,
         hyper_input: torch.Tensor,
@@ -313,7 +370,7 @@ class GatedResidual(nn.Module):
             hyper_input_normed = self.hc_norm(
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
-        if self._opt_mhc_2048_ok and not self._up_permuted:
+        if self._opt_mhc_2048_ok and not self._up_permuted and self._mhc_w8 is None:
             w = self.input_mix_weight_up.weight.data
             w.copy_(
                 w.view(self.hc_count, self.hidden_size, -1)
@@ -323,7 +380,35 @@ class GatedResidual(nn.Module):
             )
             self._up_permuted = True
         opt_gates = None
-        if (
+        if self._mhc_w8 is not None:
+            if (
+                hyper_input_normed.is_cuda
+                and hyper_input_normed.dtype == torch.bfloat16
+                and hyper_input_normed.shape[0] <= 16
+            ):
+                inject_w = (
+                    self.block_inject_weight.weight
+                    if hasattr(self, "block_inject_weight")
+                    else None
+                )
+                mixed_input, opt_gates = fused_hc_mix_2k_w8(
+                    hyper_input_normed,
+                    self._mhc_w8,
+                    self.hc_count,
+                    self.hidden_size,
+                    inject_w=inject_w,
+                    pingpong_slot=self._pingpong_slot,
+                )
+            else:
+                w_down_bf16, w_up_bf16 = dequantize_mhc_w8_pair(self._mhc_w8)
+                mixed_input = self._mix_compute_perm(
+                    hyper_input_normed,
+                    w_down_bf16,
+                    w_up_bf16,
+                    self.hc_count,
+                    self.hidden_size,
+                ).to(self.params_dtype)
+        elif (
             self._opt_mhc_2048_ok
             and fused_hc_mix_supported(
                 hyper_input_normed,

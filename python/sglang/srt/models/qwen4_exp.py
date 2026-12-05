@@ -3114,6 +3114,21 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 w8_counts["qsa_o"],
             )
 
+        from sglang.kernels.ops.gemm.hc_mix import mhc_w8_mode
+
+        if mhc_w8_mode():
+            mhc_w8_cnt = 0
+            for module in self.modules():
+                if isinstance(module, GatedResidual) and module.finalize_mhc_w8():
+                    mhc_w8_cnt += 1
+            if mhc_w8_cnt > 0:
+                torch.cuda.empty_cache()
+                logger.info(
+                    "mHC W8 (%s) enabled on %d GatedResidual blocks",
+                    mhc_w8_mode(),
+                    mhc_w8_cnt,
+                )
+
         if self.pp_group.is_last_rank and hasattr(self, "lm_head"):
             from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
                 prepare_target_lm_head_w8,
