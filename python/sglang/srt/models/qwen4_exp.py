@@ -2282,8 +2282,7 @@ class Qwen4ExpAttentionDecoderLayer(
             else:
                 gate = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
                 attn_output = attn_output * torch.sigmoid(gate)
-        output, _ = self.o_proj(attn_output)
-        return output
+        return self._call_o_proj(attn_output)
 
     def forward(
         self,
@@ -3027,9 +3026,31 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 f"{skipped_visual_count} visual weights"
             )
 
+        w8_counts = {"gdn_in": 0, "gdn_out": 0, "qsa_qkv": 0, "qsa_o": 0}
         for module in self.modules():
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
+                w8_counts["gdn_in"] += int(module._fused_in_proj_fp8 is not None)
+                w8_counts["gdn_out"] += int(module._out_proj_fp8 is not None)
+            elif isinstance(module, Qwen3_5AttentionDecoderLayer):
+                module.finalize_dense_w8_proj()
+                w8_counts["qsa_qkv"] += int(module._qkv_proj_w8 is not None)
+                w8_counts["qsa_o"] += int(module._o_proj_w8 is not None)
+        if any(w8_counts.values()):
+            from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+                dense_w8_dtype,
+                dense_w8_group_size,
+            )
+
+            logger.info(
+                "Dense W8A16 g%d (%s) enabled: gdn_in=%d gdn_out=%d qsa_qkv=%d qsa_o=%d",
+                dense_w8_group_size(),
+                dense_w8_dtype(),
+                w8_counts["gdn_in"],
+                w8_counts["gdn_out"],
+                w8_counts["qsa_qkv"],
+                w8_counts["qsa_o"],
+            )
 
         return loaded_params
 

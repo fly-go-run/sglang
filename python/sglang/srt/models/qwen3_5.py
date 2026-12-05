@@ -424,6 +424,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self._bind_packed_weight_loaders(self.in_proj_ba)
         self._fused_in_proj_weight: Optional[torch.Tensor] = None
         self._fused_in_proj_qkvz_width = 0
+        self._fused_in_proj_fp8 = None
+        self._out_proj_fp8 = None
         self._fused_in_proj_ba_width = 0
         self._fused_in_proj_scale: Optional[torch.Tensor] = None
         self._fused_in_proj_sources = None
@@ -770,9 +772,38 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             return
         fused = torch.cat([qkvz.weight.data, ba.weight.data], dim=0).contiguous()
         self._fused_in_proj_qkvz_width = qkvz.weight.shape[0]
-        qkvz.weight.data = fused[: self._fused_in_proj_qkvz_width]
-        ba.weight.data = fused[self._fused_in_proj_qkvz_width :]
-        self._fused_in_proj_weight = fused
+        from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+            dense_fp8_targets,
+            quantize_weight_fp8_g128,
+        )
+
+        fp8_targets = dense_fp8_targets()
+        if "gdn_in" in fp8_targets and fused.shape[1] % 128 == 0:
+            wq, ws = quantize_weight_fp8_g128(qkvz.weight.data)
+            w_ba_bf16 = ba.weight.data.contiguous()
+            self._fused_in_proj_fp8 = (wq, ws, w_ba_bf16)
+            self._fused_in_proj_weight = None
+            qkvz.weight.data = torch.empty((0,), dtype=fused.dtype, device=fused.device)
+            ba.weight.data = torch.empty((0,), dtype=fused.dtype, device=fused.device)
+            del fused
+        else:
+            qkvz.weight.data = fused[: self._fused_in_proj_qkvz_width]
+            ba.weight.data = fused[self._fused_in_proj_qkvz_width :]
+            self._fused_in_proj_weight = fused
+
+        if (
+            "gdn_out" in fp8_targets
+            and isinstance(self.out_proj.quant_method, UnquantizedLinearMethod)
+            and self.out_proj.weight.dtype == torch.bfloat16
+            and self.out_proj.bias is None
+            and getattr(self.out_proj, "tp_size", 1) == 1
+            and self.out_proj.weight.is_cuda
+            and self.out_proj.weight.shape[1] % 128 == 0
+        ):
+            self._out_proj_fp8 = quantize_weight_fp8_g128(self.out_proj.weight.data)
+            self.out_proj.weight.data = torch.empty(
+                (0,), dtype=torch.bfloat16, device=self.out_proj.weight.device
+            )
 
     def _finalize_fused_fp8_in_proj(self) -> bool:
         """Pack loaded Quark per-channel FP8 projections without requantizing."""
@@ -855,6 +886,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
     def _forward_input_proj(self, hidden_states: torch.Tensor):
+        if self._fused_in_proj_fp8 is not None:
+            from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+                fp8_w8a16_linear_g32_bf16tail,
+            )
+
+            x = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+            return fp8_w8a16_linear_g32_bf16tail(x, *self._fused_in_proj_fp8)
         if _use_aiter and self._fused_in_proj_weight is not None:
             # Unquantized BF16 projections consume the bf16 side of the fused
             # AR+RMSNorm tuple; one aiter GEMM replaces the two separate
@@ -1123,6 +1161,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             core_attn_out.shape[-2] * core_attn_out.shape[-1],
         )
 
+        if self._out_proj_fp8 is not None:
+            from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+                fp8_w8a16_linear_g128,
+            )
+
+            return fp8_w8a16_linear_g128(core_attn_out, *self._out_proj_fp8)
         output, _ = self.out_proj(core_attn_out)
         return output
 
@@ -1438,6 +1482,65 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             )
 
         self.alt_stream = alt_stream
+        self._is_nextn = is_nextn
+        self._qkv_proj_w8 = None
+        self._o_proj_w8 = None
+
+    def finalize_dense_w8_proj(self) -> None:
+        if self._is_nextn or self.attn_tp_size != 1:
+            return
+        from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+            dense_fp8_targets,
+            quantize_weight_fp8_g128,
+        )
+
+        targets = dense_fp8_targets()
+        if (
+            "qsa_qkv" in targets
+            and isinstance(self.qkv_proj.quant_method, UnquantizedLinearMethod)
+            and self.qkv_proj.weight.dtype == torch.bfloat16
+            and self.qkv_proj.bias is None
+            and self.qkv_proj.weight.is_cuda
+            and self.qkv_proj.weight.shape[1] % 128 == 0
+        ):
+            self._qkv_proj_w8 = quantize_weight_fp8_g128(self.qkv_proj.weight.data)
+            self.qkv_proj.weight.data = torch.empty(
+                (0,), dtype=torch.bfloat16, device=self.qkv_proj.weight.device
+            )
+
+        if (
+            "qsa_o" in targets
+            and isinstance(self.o_proj.quant_method, UnquantizedLinearMethod)
+            and self.o_proj.weight.dtype == torch.bfloat16
+            and self.o_proj.bias is None
+            and self.o_proj.weight.is_cuda
+            and self.o_proj.weight.shape[1] % 128 == 0
+        ):
+            self._o_proj_w8 = quantize_weight_fp8_g128(self.o_proj.weight.data)
+            self.o_proj.weight.data = torch.empty(
+                (0,), dtype=torch.bfloat16, device=self.o_proj.weight.device
+            )
+
+    def _call_qkv_proj(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self._qkv_proj_w8 is not None:
+            from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+                fp8_w8a16_linear_g128,
+            )
+
+            x = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
+            return fp8_w8a16_linear_g128(x, *self._qkv_proj_w8)
+        qkv, _ = self.qkv_proj(hidden_states)
+        return qkv
+
+    def _call_o_proj(self, attn_output: torch.Tensor) -> torch.Tensor:
+        if self._o_proj_w8 is not None:
+            from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+                fp8_w8a16_linear_g128,
+            )
+
+            return fp8_w8a16_linear_g128(attn_output, *self._o_proj_w8)
+        output, _ = self.o_proj(attn_output)
+        return output
 
     def _apply_qk_norm(
         self, q: torch.Tensor, k: torch.Tensor
@@ -1476,7 +1579,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
 
     def forward_prepare_cuda_fused(self, positions, hidden_states):
         """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave."""
-        qkv, _ = self.qkv_proj(hidden_states)
+        qkv = self._call_qkv_proj(hidden_states)
         if self.attn_output_gate:
             q_gate, k, v = qkv.split(
                 [self.q_size * 2, self.kv_size, self.kv_size], dim=-1
@@ -1509,7 +1612,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             hidden_states = _select_fused_ar_input_for_linear(
                 hidden_states, self.qkv_proj
             )
-        qkv, _ = self.qkv_proj(hidden_states)
+        qkv = self._call_qkv_proj(hidden_states)
         if self.attn_output_gate:
             q_gate, k, v = qkv.split(
                 [self.q_size * 2, self.kv_size, self.kv_size], dim=-1
@@ -1532,7 +1635,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             hidden_states = _select_fused_ar_input_for_linear(
                 hidden_states, self.qkv_proj
             )
-        qkv, _ = self.qkv_proj(hidden_states)
+        qkv = self._call_qkv_proj(hidden_states)
         if self.attn_output_gate:
             q_gate, k, v = qkv.split(
                 [self.q_size * 2, self.kv_size, self.kv_size], dim=-1
@@ -1563,7 +1666,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         if not getattr(rotary_emb, "mrope_section", None):
             return self.forward_prepare_native(positions, hidden_states)
 
-        qkv, _ = self.qkv_proj(hidden_states)
+        qkv = self._call_qkv_proj(hidden_states)
         if positions.ndim == 1:
             positions = positions.expand(3, -1)
         cos_sin = rotary_emb.cos_sin_cache[positions].to(qkv)
@@ -1584,7 +1687,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         return q, k, v, gate if self.attn_output_gate else None
 
     def forward_prepare_npu(self, positions, hidden_states, forward_batch):
-        qkv, _ = self.qkv_proj(hidden_states)
+        qkv = self._call_qkv_proj(hidden_states)
         if self.refreshes_rope_cos_sin:
             self.rotary_emb.get_cos_sin_with_position(positions)
 
@@ -1655,8 +1758,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 gate_val = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
                 attn_output = npu_fused_sigmoid_mul(attn_output, gate_val.contiguous())
 
-        output, _ = self.o_proj(attn_output)
-        return output
+        return self._call_o_proj(attn_output)
 
     def forward(
         self,
@@ -1901,6 +2003,8 @@ class Qwen3_5ForCausalLM(nn.Module):
                     )
                     module.finalize_fused_in_proj()
                     packed += int(module._fused_in_proj_weight is not None)
+                elif isinstance(module, Qwen3_5AttentionDecoderLayer):
+                    module.finalize_dense_w8_proj()
             logger.info(
                 "Packed BF16/FP8 GDN input projection enabled for %d layers", packed
             )
