@@ -502,6 +502,7 @@ class DFlashWorkerV2(BaseSpecWorker):
     _runtime = None  # see kernel_plugins/nvidia/kimi_k31_dflash_binding.py
     _verify_planner: Optional[DSparkVerifyPlanner] = None
     _aux_pending: bool = False
+    _mamba_commit_pending: bool = False
 
     @property
     def has_bound_runtime(self) -> bool:
@@ -795,6 +796,21 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._aux_done: Optional[torch.cuda.Event] = None
         if self._aux_overlap:
             logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
+        import os
+
+        self._mamba_commit_overlap = (
+            is_cuda()
+            and os.environ.get("SGLANG_OPT_DFLASH_MAMBA_COMMIT_OVERLAP", "0") == "1"
+            and not get_schedule().disable_overlap_schedule
+            and not get_memory().enable_unified_memory
+            and not get_memory().enable_hierarchical_cache
+        )
+        self._mamba_commit_stream: Optional[torch.cuda.Stream] = None
+        self._mamba_commit_done: Optional[torch.cuda.Event] = None
+        if self._mamba_commit_overlap:
+            logger.info(
+                "DFLASH target Mamba/GDN/PLE verify commit runs overlapped on side stream"
+            )
         self._init_verify_planner()
 
     def _init_verify_planner(self) -> None:
@@ -2562,6 +2578,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             torch.cuda.current_stream(self.device).wait_event(self._aux_done)
             self._aux_pending = False
 
+    def _join_mamba_commit(self) -> None:
+        if self._mamba_commit_pending:
+            torch.cuda.current_stream(self.device).wait_event(self._mamba_commit_done)
+            self._mamba_commit_pending = False
+
     def _append_target_hidden_sequential(
         self,
         ctx_hidden: torch.Tensor,
@@ -3011,6 +3032,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             # A pending aux append may own draft KV rows this forward reuses; only the
             # decode draft prep (no KV writes) runs beside it, up to the draft forward.
             self._join_aux()
+            self._join_mamba_commit()
 
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
             self._note_non_decode_step()
@@ -3558,6 +3580,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             batch.hisparse_coordinator.prepare_spec_verify(batch)
         sampling_info = batch.sampling_info
 
+        # Join previous step's overlapped target Mamba/GDN/PLE commit after draft
+        # completes and before the next target verify reads Mamba/GDN/PLE state.
+        self._join_mamba_commit()
         seq_lens_pre_verify = (
             batch.seq_lens.clone() if self._need_mamba_verify_commit else None
         )
@@ -3715,12 +3740,34 @@ class DFlashWorkerV2(BaseSpecWorker):
             assert seq_lens_pre_verify is not None
             if new_seq_lens is None:
                 new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
-            self._update_target_mamba_state_after_verify(
-                batch=batch,
-                seq_lens_pre_verify=seq_lens_pre_verify,
-                seq_lens_post_verify=new_seq_lens,
-                commit_lens=commit_lens,
-            )
+            if self._mamba_commit_overlap:
+                current = torch.cuda.current_stream(self.device)
+                if self._mamba_commit_stream is None:
+                    self._mamba_commit_stream = torch.cuda.Stream(device=self.device)
+                    self._mamba_commit_done = torch.cuda.Event()
+                self._mamba_commit_stream.wait_stream(current)
+                seq_lens_pre_verify.record_stream(self._mamba_commit_stream)
+                new_seq_lens.record_stream(self._mamba_commit_stream)
+                commit_lens.record_stream(self._mamba_commit_stream)
+                batch.req_pool_indices.record_stream(self._mamba_commit_stream)
+                if batch.mamba_track_indices is not None:
+                    batch.mamba_track_indices.record_stream(self._mamba_commit_stream)
+                with torch.cuda.stream(self._mamba_commit_stream):
+                    self._update_target_mamba_state_after_verify(
+                        batch=batch,
+                        seq_lens_pre_verify=seq_lens_pre_verify,
+                        seq_lens_post_verify=new_seq_lens,
+                        commit_lens=commit_lens,
+                    )
+                self._mamba_commit_done.record(self._mamba_commit_stream)
+                self._mamba_commit_pending = True
+            else:
+                self._update_target_mamba_state_after_verify(
+                    batch=batch,
+                    seq_lens_pre_verify=seq_lens_pre_verify,
+                    seq_lens_post_verify=new_seq_lens,
+                    commit_lens=commit_lens,
+                )
 
         if new_seq_lens is None:
             new_seq_lens = prefix_lens + commit_lens.to(prefix_lens.dtype)
@@ -3785,7 +3832,19 @@ class DFlashWorkerV2(BaseSpecWorker):
             accept_lens=commit_lens,
             can_run_cuda_graph=can_run_cuda_graph,
             next_draft_input=next_draft_input,
-            side_stream_done=self._aux_done if self._aux_pending else None,
+            side_stream_done=(
+                (self._aux_done, self._mamba_commit_done)
+                if (self._aux_pending and self._mamba_commit_pending)
+                else (
+                    self._aux_done
+                    if self._aux_pending
+                    else (
+                        self._mamba_commit_done
+                        if self._mamba_commit_pending
+                        else None
+                    )
+                )
+            ),
             speculative_num_draft_tokens=int(self.block_size),
             # The non-overlap (sync) scheduler path advances batch.seq_lens
             # from the result; overlap carries it via next_draft_input instead.

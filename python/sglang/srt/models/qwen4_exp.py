@@ -198,6 +198,9 @@ def _get_processed_token_count(
     return processed_tokens
 
 
+_PLE_STATIC_VERIFY_CACHE: dict = {}
+
+
 class _PLEBatch(msgspec.Struct, frozen=True):
     mode: ForwardMode
     use_decode_fast_path: bool
@@ -212,6 +215,7 @@ class _PLEBatch(msgspec.Struct, frozen=True):
     query_start_loc: torch.Tensor | None
     ngram_context: Optional[torch.Tensor]
     ngram_eos_token_id: Optional[int]
+    use_static_verify_fast_path: bool = False
 
 
 class _BreakablePLEBatch:
@@ -304,10 +308,13 @@ def _prepare_ple_batch(
     physical_tokens = input_ids.shape[0]
     processed_tokens = _get_processed_token_count(forward_batch, physical_tokens)
     tokens = input_ids[:processed_tokens]
-    positions = torch.arange(processed_tokens, device=tokens.device, dtype=torch.long)
     packed_query_start_loc = None
+    use_static_verify_fast_path = False
+    valid_tokens = None
 
     if mode.is_target_verify():
+        import os
+
         assert forward_batch.spec_info is not None
         row_width = int(forward_batch.spec_info.draft_token_num)
         if row_width <= 0 or processed_tokens % row_width != 0:
@@ -316,32 +323,76 @@ def _prepare_ple_batch(
                 f"{processed_tokens=} {row_width=}"
             )
         sequence_count = processed_tokens // row_width
-        # Eager verify rows can be shorter than the row stride;
-        # ignore the synthetic one-token lengths from DP attention's verify-as-EXTEND.
-        lengths = (
-            forward_batch.extend_seq_lens[:sequence_count].long()
-            if forward_batch.forward_mode.is_target_verify()
+        is_uniform_verify = not (
+            forward_batch.forward_mode.is_target_verify()
             and forward_batch.extend_seq_lens is not None
-            else torch.full(
-                (sequence_count,),
-                row_width,
-                dtype=torch.long,
-                device=tokens.device,
-            )
         )
-        if lengths.shape[0] != sequence_count:
-            raise RuntimeError(
-                "target verify length metadata does not match its fixed rows: "
-                f"{lengths.shape[0]=} {sequence_count=}"
+        if (
+            is_uniform_verify
+            and os.environ.get("SGLANG_OPT_P23_SPEC_OVERLAP", "0") == "1"
+        ):
+            use_static_verify_fast_path = True
+            cache_key = (tokens.device, sequence_count, row_width)
+            cached_meta = _PLE_STATIC_VERIFY_CACHE.get(cache_key)
+            if cached_meta is None:
+                pos = torch.arange(
+                    processed_tokens, device=tokens.device, dtype=torch.long
+                )
+                lengths = torch.full(
+                    (sequence_count,),
+                    row_width,
+                    dtype=torch.long,
+                    device=tokens.device,
+                )
+                req_indices = torch.div(pos, row_width, rounding_mode="floor")
+                token_offsets = pos - req_indices * row_width
+                valid_tokens = torch.ones(
+                    processed_tokens, dtype=torch.bool, device=tokens.device
+                )
+                if not torch.cuda.is_current_stream_capturing():
+                    _PLE_STATIC_VERIFY_CACHE[cache_key] = (
+                        lengths,
+                        req_indices,
+                        token_offsets,
+                        valid_tokens,
+                    )
+            else:
+                lengths, req_indices, token_offsets, valid_tokens = cached_meta
+        else:
+            positions = torch.arange(
+                processed_tokens, device=tokens.device, dtype=torch.long
             )
-        req_indices = torch.div(positions, row_width, rounding_mode="floor")
-        token_offsets = positions - req_indices * row_width
+            # Eager verify rows can be shorter than the row stride;
+            # ignore the synthetic one-token lengths from DP attention's verify-as-EXTEND.
+            lengths = (
+                forward_batch.extend_seq_lens[:sequence_count].long()
+                if not is_uniform_verify
+                else torch.full(
+                    (sequence_count,),
+                    row_width,
+                    dtype=torch.long,
+                    device=tokens.device,
+                )
+            )
+            if lengths.shape[0] != sequence_count:
+                raise RuntimeError(
+                    "target verify length metadata does not match its fixed rows: "
+                    f"{lengths.shape[0]=} {sequence_count=}"
+                )
+            req_indices = torch.div(positions, row_width, rounding_mode="floor")
+            token_offsets = positions - req_indices * row_width
     elif mode.is_decode():
+        positions = torch.arange(
+            processed_tokens, device=tokens.device, dtype=torch.long
+        )
         lengths = torch.ones(processed_tokens, dtype=torch.long, device=tokens.device)
         row_width = 1
         req_indices = positions
         token_offsets = torch.zeros_like(positions)
     else:
+        positions = torch.arange(
+            processed_tokens, device=tokens.device, dtype=torch.long
+        )
         if forward_batch.extend_seq_lens is None:
             raise RuntimeError(f"PLE requires sequence lengths in {mode!r}")
         lengths = forward_batch.extend_seq_lens.long()
@@ -366,13 +417,14 @@ def _prepare_ple_batch(
         token_offsets = positions - query_start_loc.index_select(0, req_indices)
 
     sequence_count = lengths.shape[0]
-    if use_decode_fast_path:
-        # One token per decode row: every offset is valid, no index-select needed.
-        valid_tokens = torch.ones(
-            processed_tokens, dtype=torch.bool, device=tokens.device
-        )
-    else:
-        valid_tokens = token_offsets < lengths.index_select(0, req_indices)
+    if valid_tokens is None:
+        if use_decode_fast_path:
+            # One token per decode row: every offset is valid, no index-select needed.
+            valid_tokens = torch.ones(
+                processed_tokens, dtype=torch.bool, device=tokens.device
+            )
+        else:
+            valid_tokens = token_offsets < lengths.index_select(0, req_indices)
 
     # The forward's resolved slots: the request table may already be reused here.
     # Graph replay marks padded rows -1; the clamp sends them to dummy slot 0.
@@ -412,6 +464,8 @@ def _prepare_ple_batch(
             # One token per decode row:
             # this view is the padded tensor the general path would materialize.
             padded = tokens.unsqueeze(1)
+        elif use_static_verify_fast_path:
+            padded = tokens.view(sequence_count, row_width)
         else:
             padded = tokens.new_full((sequence_count, row_width), ngram_eos_token_id)
             if processed_tokens:
@@ -446,6 +500,7 @@ def _prepare_ple_batch(
         query_start_loc=packed_query_start_loc,
         ngram_context=ngram_context,
         ngram_eos_token_id=ngram_eos_token_id,
+        use_static_verify_fast_path=use_static_verify_fast_path,
     )
 
 
@@ -461,23 +516,26 @@ def _commit_ple_batch(batch: Optional[_PLEBatch], forward_batch: ForwardBatch) -
     context_len = context.shape[1] - batch.row_width
     if batch.mode.is_target_verify():
         step_contexts = context.unfold(1, context_len, 1)[:, 1:]
-        valid_steps = batch.valid_tokens.reshape(
-            batch.lengths.shape[0], batch.row_width
-        )
         dst_indices_raw = select_verify_intermediate_state_indices(
             None,
             forward_batch.req_pool_indices,
             batch.lengths.ne(0),
             pool.size,
         )
-        ngram.set_intermediate_context(
-            torch.where(
-                valid_steps.unsqueeze(-1),
-                step_contexts,
-                torch.full_like(step_contexts, batch.ngram_eos_token_id),
-            ),
-            dst_indices_raw,
-        )
+        if batch.use_static_verify_fast_path:
+            ngram.set_intermediate_context(step_contexts, dst_indices_raw)
+        else:
+            valid_steps = batch.valid_tokens.reshape(
+                batch.lengths.shape[0], batch.row_width
+            )
+            ngram.set_intermediate_context(
+                torch.where(
+                    valid_steps.unsqueeze(-1),
+                    step_contexts,
+                    torch.full_like(step_contexts, batch.ngram_eos_token_id),
+                ),
+                dst_indices_raw,
+            )
         return
 
     if batch.use_decode_fast_path:
@@ -945,6 +1003,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         else:
             if batch.use_decode_fast_path:
                 contexts = batch.ngram_context
+            elif batch.use_static_verify_fast_path:
+                contexts = batch.ngram_context.unfold(1, self.ngram_size, 1).reshape(
+                    batch.processed_tokens, self.ngram_size
+                )
             else:
                 contexts = batch.ngram_context.unfold(1, self.ngram_size, 1)[
                     batch.req_indices, batch.token_offsets
@@ -1660,7 +1722,7 @@ class Qwen4ExpPLELayer(nn.Module):
             return output
         conv_output = self._short_conv(gated_value_normed, forward_batch, batch)
         output = gated_value + conv_output
-        if not batch.use_decode_fast_path:
+        if not (batch.use_decode_fast_path or batch.use_static_verify_fast_path):
             output = torch.where(
                 batch.valid_tokens.unsqueeze(-1),
                 output,

@@ -5934,7 +5934,12 @@ class Scheduler(
         )
         self.copy_stream.wait_stream(self.forward_stream)
         if batch_result.side_stream_done is not None:
-            self.copy_stream.wait_event(batch_result.side_stream_done)
+            if isinstance(batch_result.side_stream_done, tuple):
+                for _ev in batch_result.side_stream_done:
+                    if _ev is not None:
+                        self.copy_stream.wait_event(_ev)
+            else:
+                self.copy_stream.wait_event(batch_result.side_stream_done)
         with self.copy_stream_ctx:
             if not self.enable_async_d2h_copy:
                 copy_fn()
