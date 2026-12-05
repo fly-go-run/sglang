@@ -43,12 +43,12 @@ import torch
 import triton
 import triton.language as tl
 
-from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
-import os
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_gfx95_supported
 
-_OPT_GDN_FUSION = os.environ.get("SGLANG_OPT_GDN_FUSION", "0") == "1"
+_OPT_GDN_FUSION = envs.SGLANG_OPT_GDN_FUSION.get()
 
 _IS_GFX95 = is_gfx95_supported()
 

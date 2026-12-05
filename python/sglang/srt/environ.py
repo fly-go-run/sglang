@@ -1919,6 +1919,23 @@ class Envs:
     SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get
     )
+    # Overlap target Mamba/GDN/PLE verify commit on a dedicated side stream.
+    SGLANG_OPT_DFLASH_MAMBA_COMMIT_OVERLAP = EnvBool(False)
+    # Qwen4 PLE static uniform target-verify zero-copy fast path.
+    SGLANG_OPT_P23_SPEC_OVERLAP = EnvBool(False)
+    # DFlash draft-only weight quantization modes ("nvfp4" / "mxfp8" / "").
+    SGLANG_DFLASH_DRAFT_LM_HEAD_DTYPE = EnvStr("")
+    SGLANG_DFLASH_DRAFT_BODY_DTYPE = EnvStr("")
+    # Qwen4 / Blackwell SM120 decode kernel fusions (off by default).
+    SGLANG_OPT_MHC_FUSION = EnvBool(False)
+    SGLANG_OPT_MOE_FUSION = EnvBool(False)
+    SGLANG_OPT_GDN_FUSION = EnvBool(False)
+    # Online W8A16 dense linear targets (comma-separated: gdn_in,qsa,gdn_out_u8g16,shared_down_u8g16).
+    SGLANG_OPT_DENSE_FP8 = EnvStr("")
+    SGLANG_OPT_DENSE_W8_DTYPE = EnvStr("int8")
+    SGLANG_OPT_DENSE_W8_GS = EnvInt(32)
+    # Online W8A16 target lm_head quantization mode ("g16_asym" / "1" / "").
+    SGLANG_OPT_TARGET_LM_HEAD_W8 = EnvStr("")
     SGLANG_ENABLE_LILICORR_SAMPLING = EnvBool(False)
     SGLANG_LILICORR_REQUIRE_SAMPLING = EnvBool(False)
     SGLANG_RAGGED_VERIFY_MODE = EnvStr("static")

@@ -1,5 +1,4 @@
 import logging
-import os
 from functools import lru_cache
 from typing import Optional
 
@@ -8,11 +7,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.gemm.hc_mix import (
     fused_hc_mix,
     fused_hc_mix_2k,
     fused_hc_mix_supported,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_mix_supported,
     flydsl_hc_mix_weights_supported,
@@ -22,11 +23,11 @@ from sglang.srt.utils import is_npu
 
 _is_npu = is_npu()
 _logger = logging.getLogger(__name__)
-_hc_mix_pingpong_counter = 0
+_mhc_fusion_logged = False
 
 
 def _opt_mhc_fusion_enabled() -> bool:
-    return os.environ.get("SGLANG_OPT_MHC_FUSION", "").strip() == "1"
+    return envs.SGLANG_OPT_MHC_FUSION.get()
 
 
 @lru_cache(None)
@@ -112,6 +113,7 @@ class GatedResidual(nn.Module):
         use_mix: bool = True,
         use_combine: bool = True,
         role: Optional[str] = None,
+        pingpong_slot: Optional[int] = None,
     ):
         super().__init__()
 
@@ -170,6 +172,7 @@ class GatedResidual(nn.Module):
             and use_mix
             and not _is_npu
             and torch.cuda.is_available()
+            and is_arch_support_pdl()
             and self.hc_count == 4
             and self.hidden_size == 2048
             and config.hc_lowrank == 256
@@ -177,15 +180,16 @@ class GatedResidual(nn.Module):
             and config.params_dtype == torch.bfloat16
         )
         self._up_permuted = False
-        self._pingpong_slot: Optional[int] = None
+        self._pingpong_slot: Optional[int] = (
+            pingpong_slot if (self._opt_mhc_2048_ok and use_combine) else None
+        )
         if self._opt_mhc_2048_ok and use_combine:
-            global _hc_mix_pingpong_counter
-            self._pingpong_slot = _hc_mix_pingpong_counter & 1
-            if _hc_mix_pingpong_counter == 0:
-                _logger.warning(
+            global _mhc_fusion_logged
+            if not _mhc_fusion_logged:
+                _mhc_fusion_logged = True
+                _logger.info(
                     "mHC fusion enabled (SGLANG_OPT_MHC_FUSION=1): 2-kernel split-K mix + fused combine_gate + fused combine_apply_norm_2048"
                 )
-            _hc_mix_pingpong_counter += 1
 
         self._gate_stream = None
         if use_combine:
@@ -428,6 +432,90 @@ class GatedResidual(nn.Module):
             hyper_input_normed.record_stream(stream)
         return mixed_input, (hyper_input, hyper_input_normed, partials)
 
+    def _try_opt_combine_2048(
+        self,
+        block_output: torch.Tensor,
+        hyper_input: torch.Tensor,
+        partials: Optional[torch.Tensor],
+        next_norm: Optional[GroupedGemmaRMSNorm],
+    ) -> tuple[bool, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Handle deferred MoE combine and/or 2048-dim Blackwell PDL combine (+ optional norm)."""
+        pending = self._pending_moe_combine
+        self._pending_moe_combine = None
+        use_opt = (
+            self._opt_mhc_2048_ok
+            and partials is not None
+            and partials.dim() == 2
+        )
+        can_fuse_norm = (
+            next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and next_norm.weight.dtype == torch.bfloat16
+        )
+        if pending is not None:
+            routed_per_topk, shared_out, moe_hidden, shared_gate_w, routed_scale = pending
+            if use_opt:
+                from sglang.kernels.ops.elementwise.hc_combine_decode import (
+                    hc_combine_apply_2048_from_moe,
+                    hc_combine_apply_norm_2048_from_moe,
+                )
+
+                if can_fuse_norm:
+                    comb, norm = hc_combine_apply_norm_2048_from_moe(
+                        routed_per_topk,
+                        shared_out,
+                        moe_hidden,
+                        shared_gate_w,
+                        hyper_input,
+                        partials,
+                        next_norm.weight,
+                        next_norm.variance_epsilon,
+                        routed_scale,
+                    )
+                    return True, comb, norm
+                return (
+                    True,
+                    hc_combine_apply_2048_from_moe(
+                        routed_per_topk,
+                        shared_out,
+                        moe_hidden,
+                        shared_gate_w,
+                        hyper_input,
+                        partials,
+                        routed_scale,
+                    ),
+                    None,
+                )
+            # Safety fallback if partials were absent: materialize block_output.
+            from sgl_kernel import moe_sum_reduce
+            from sglang.kernels.ops.elementwise.elementwise import (
+                fused_gate_sigmoid_mul_add,
+            )
+
+            block_output = torch.empty_like(shared_out)
+            moe_sum_reduce(routed_per_topk, block_output, routed_scale)
+            fused_gate_sigmoid_mul_add(moe_hidden, shared_gate_w, shared_out, block_output)
+            return False, block_output, None
+
+        if use_opt and block_output.dtype == torch.bfloat16:
+            from sglang.kernels.ops.elementwise.hc_combine_decode import (
+                hc_combine_apply_2048,
+                hc_combine_apply_norm_2048,
+            )
+
+            if can_fuse_norm:
+                comb, norm = hc_combine_apply_norm_2048(
+                    block_output,
+                    hyper_input,
+                    partials,
+                    next_norm.weight,
+                    next_norm.variance_epsilon,
+                )
+                return True, comb, norm
+            return True, hc_combine_apply_2048(block_output, hyper_input, partials), None
+
+        return False, block_output, None
+
     def combine_and_normalize(
         self,
         block_output: torch.Tensor,
@@ -440,87 +528,12 @@ class GatedResidual(nn.Module):
         Callers must only pass the norm when no PLE or other update intervenes.
         """
         hyper_input, _, partials = residuals
-        pending = self._pending_moe_combine
-        self._pending_moe_combine = None
-        if (
-            pending is not None
-            and self._opt_mhc_2048_ok
-            and partials is not None
-            and partials.dim() == 2
-        ):
-            routed_per_topk, shared_out, moe_hidden, shared_gate_w, routed_scale = pending
-            if (
-                next_norm is not None
-                and next_norm.group_size == self.hidden_size
-                and next_norm.weight.dtype == torch.bfloat16
-            ):
-                from sglang.kernels.ops.elementwise.hc_combine_decode import (
-                    hc_combine_apply_norm_2048_from_moe,
-                )
-
-                return hc_combine_apply_norm_2048_from_moe(
-                    routed_per_topk,
-                    shared_out,
-                    moe_hidden,
-                    shared_gate_w,
-                    hyper_input,
-                    partials,
-                    next_norm.weight,
-                    next_norm.variance_epsilon,
-                    routed_scale,
-                )
-            from sglang.kernels.ops.elementwise.hc_combine_decode import (
-                hc_combine_apply_2048_from_moe,
-            )
-
-            return (
-                hc_combine_apply_2048_from_moe(
-                    routed_per_topk,
-                    shared_out,
-                    moe_hidden,
-                    shared_gate_w,
-                    hyper_input,
-                    partials,
-                    routed_scale,
-                ),
-                None,
-            )
-        if pending is not None:
-            # Safety fallback if partials were absent: materialize block_output.
-            routed_per_topk, shared_out, moe_hidden, shared_gate_w, routed_scale = pending
-            from sgl_kernel import moe_sum_reduce
-            from sglang.kernels.ops.elementwise.elementwise import fused_gate_sigmoid_mul_add
-
-            block_output = torch.empty_like(shared_out)
-            moe_sum_reduce(routed_per_topk, block_output, routed_scale)
-            fused_gate_sigmoid_mul_add(moe_hidden, shared_gate_w, shared_out, block_output)
-        if (
-            self._opt_mhc_2048_ok
-            and partials is not None
-            and partials.dim() == 2
-            and block_output.dtype == torch.bfloat16
-        ):
-            if (
-                next_norm is not None
-                and next_norm.group_size == self.hidden_size
-                and next_norm.weight.dtype == torch.bfloat16
-            ):
-                from sglang.kernels.ops.elementwise.hc_combine_decode import (
-                    hc_combine_apply_norm_2048,
-                )
-
-                return hc_combine_apply_norm_2048(
-                    block_output,
-                    hyper_input,
-                    partials,
-                    next_norm.weight,
-                    next_norm.variance_epsilon,
-                )
-            from sglang.kernels.ops.elementwise.hc_combine_decode import (
-                hc_combine_apply_2048,
-            )
-
-            return hc_combine_apply_2048(block_output, hyper_input, partials), None
+        handled, res_or_block, norm_out = self._try_opt_combine_2048(
+            block_output, hyper_input, partials, next_norm
+        )
+        if handled:
+            return res_or_block, norm_out
+        block_output = res_or_block
         if (
             partials is not None
             and next_norm is not None
@@ -550,47 +563,12 @@ class GatedResidual(nn.Module):
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
         hyper_input, hyper_input_normed, partials = residuals
-        pending = self._pending_moe_combine
-        self._pending_moe_combine = None
-        if (
-            pending is not None
-            and self._opt_mhc_2048_ok
-            and partials is not None
-            and partials.dim() == 2
-        ):
-            routed_per_topk, shared_out, moe_hidden, shared_gate_w, routed_scale = pending
-            from sglang.kernels.ops.elementwise.hc_combine_decode import (
-                hc_combine_apply_2048_from_moe,
-            )
-
-            return hc_combine_apply_2048_from_moe(
-                routed_per_topk,
-                shared_out,
-                moe_hidden,
-                shared_gate_w,
-                hyper_input,
-                partials,
-                routed_scale,
-            )
-        if pending is not None:
-            routed_per_topk, shared_out, moe_hidden, shared_gate_w, routed_scale = pending
-            from sgl_kernel import moe_sum_reduce
-            from sglang.kernels.ops.elementwise.elementwise import fused_gate_sigmoid_mul_add
-
-            block_output = torch.empty_like(shared_out)
-            moe_sum_reduce(routed_per_topk, block_output, routed_scale)
-            fused_gate_sigmoid_mul_add(moe_hidden, shared_gate_w, shared_out, block_output)
-        if (
-            self._opt_mhc_2048_ok
-            and partials is not None
-            and partials.dim() == 2
-            and block_output.dtype == torch.bfloat16
-        ):
-            from sglang.kernels.ops.elementwise.hc_combine_decode import (
-                hc_combine_apply_2048,
-            )
-
-            return hc_combine_apply_2048(block_output, hyper_input, partials)
+        handled, res_or_block, _ = self._try_opt_combine_2048(
+            block_output, hyper_input, partials, next_norm=None
+        )
+        if handled:
+            return res_or_block
+        block_output = res_or_block
         if partials is not None:
             from sglang.kernels.ops.elementwise.hc_combine_decode import (
                 hc_combine_apply,

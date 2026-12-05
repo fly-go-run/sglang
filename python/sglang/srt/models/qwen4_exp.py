@@ -199,6 +199,7 @@ def _get_processed_token_count(
 
 
 _PLE_STATIC_VERIFY_CACHE: dict = {}
+_OPT_P23_SPEC_OVERLAP = envs.SGLANG_OPT_P23_SPEC_OVERLAP.get()
 
 
 class _PLEBatch(msgspec.Struct, frozen=True):
@@ -313,8 +314,6 @@ def _prepare_ple_batch(
     valid_tokens = None
 
     if mode.is_target_verify():
-        import os
-
         assert forward_batch.spec_info is not None
         row_width = int(forward_batch.spec_info.draft_token_num)
         if row_width <= 0 or processed_tokens % row_width != 0:
@@ -327,10 +326,7 @@ def _prepare_ple_batch(
             forward_batch.forward_mode.is_target_verify()
             and forward_batch.extend_seq_lens is not None
         )
-        if (
-            is_uniform_verify
-            and os.environ.get("SGLANG_OPT_P23_SPEC_OVERLAP", "0") == "1"
-        ):
+        if is_uniform_verify and _OPT_P23_SPEC_OVERLAP:
             use_static_verify_fast_path = True
             cache_key = (tokens.device, sequence_count, row_width)
             cached_meta = _PLE_STATIC_VERIFY_CACHE.get(cache_key)
@@ -1914,11 +1910,13 @@ class Qwen4ExpLayerExtensionMixin:
             hc_config,
             use_mix=True,
             use_combine=True,
+            pingpong_slot=0,
         )
         self.mlp_hyper_connection = GatedResidual(
             hc_config,
             use_mix=True,
             use_combine=True,
+            pingpong_slot=1,
         )
         if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
             self.mlp._hc_target = self.mlp_hyper_connection
@@ -3094,6 +3092,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for module in self.modules():
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
+                module.finalize_out_proj_w8()
                 w8_counts["gdn_in"] += int(module._fused_in_proj_fp8 is not None)
                 w8_counts["gdn_out"] += int(module._out_proj_fp8 is not None)
             elif isinstance(module, Qwen3_5AttentionDecoderLayer):

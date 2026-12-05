@@ -400,6 +400,9 @@ def fused_hc_mix_2k(
     """Two-kernel split-K HC mix (HC=4, HS=2048, LOWRANK=256) with optional fused combine gate."""
     rows, k = hyper_input_normed.shape
     lowrank = w_down.shape[0]
+    assert rows <= 16 and lowrank == 256 and hc == 4 and hs == 2048 and k == hc * hs, (
+        f"fused_hc_mix_2k shape mismatch: rows={rows} k={k} lowrank={lowrank} hc={hc} hs={hs}"
+    )
     device = hyper_input_normed.device
     out = torch.empty((rows, hs), dtype=hyper_input_normed.dtype, device=device)
     if rows == 0:

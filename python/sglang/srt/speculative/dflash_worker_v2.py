@@ -794,19 +794,42 @@ class DFlashWorkerV2(BaseSpecWorker):
         )
         self._aux_stream: Optional[torch.cuda.Stream] = None
         self._aux_done: Optional[torch.cuda.Event] = None
-        if self._aux_overlap:
-            logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
-        import os
-
         self._mamba_commit_overlap = (
             is_cuda()
-            and os.environ.get("SGLANG_OPT_DFLASH_MAMBA_COMMIT_OVERLAP", "0") == "1"
+            and envs.SGLANG_OPT_DFLASH_MAMBA_COMMIT_OVERLAP.get()
             and not get_schedule().disable_overlap_schedule
             and not get_memory().enable_unified_memory
             and not get_memory().enable_hierarchical_cache
         )
         self._mamba_commit_stream: Optional[torch.cuda.Stream] = None
         self._mamba_commit_done: Optional[torch.cuda.Event] = None
+
+        # Safety guard: on quantized KV cache (fp4_e4m3_block16 / fp8_e4m3), disable
+        # DFlash aux-graph / commit-metadata / side-stream overlap flags to avoid
+        # SM120 async illegal memory access on long-context sparse decode.
+        kv_dtype = str(getattr(self.server_args, "kv_cache_dtype", "auto")).lower()
+        if kv_dtype.startswith(("fp4", "fp8")) and any(
+            (
+                self._use_aux_graph,
+                self._use_commit_metadata,
+                self._batched_small_copy,
+                self._aux_overlap,
+                self._mamba_commit_overlap,
+            )
+        ):
+            logger.warning(
+                "Disabling DFlash aux-graph / commit-metadata / side-stream overlap "
+                "flags for quantized kv_cache_dtype=%s (SM120 safety guard).",
+                kv_dtype,
+            )
+            self._use_aux_graph = False
+            self._use_commit_metadata = False
+            self._batched_small_copy = False
+            self._aux_overlap = False
+            self._mamba_commit_overlap = False
+
+        if self._aux_overlap:
+            logger.info("DFLASH aux graph runs on a side stream beside the draft prep")
         if self._mamba_commit_overlap:
             logger.info(
                 "DFLASH target Mamba/GDN/PLE verify commit runs overlapped on side stream"

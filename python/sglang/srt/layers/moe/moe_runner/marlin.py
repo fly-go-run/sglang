@@ -1,25 +1,30 @@
 from __future__ import annotations
 
-# Optional per-call side-channel for fused Qwen4 Marlin pre-align & deferred combine.
-_MARLIN_OPT_CONTEXT = [None, False]
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Optional
+
+# Thread/async-safe per-call side-channel for fused Qwen4 Marlin pre-align & deferred combine.
+_MARLIN_OPT_CONTEXT: ContextVar[tuple[Optional[tuple], bool]] = ContextVar(
+    "_MARLIN_OPT_CONTEXT", default=(None, False)
+)
 
 
-def set_marlin_opt_context(pre_align, no_combine_override: bool = False):
-    _MARLIN_OPT_CONTEXT[0] = pre_align
-    _MARLIN_OPT_CONTEXT[1] = no_combine_override
+@contextmanager
+def marlin_opt_context(pre_align, no_combine_override: bool = False):
+    token = _MARLIN_OPT_CONTEXT.set((pre_align, no_combine_override))
+    try:
+        yield
+    finally:
+        _MARLIN_OPT_CONTEXT.reset(token)
 
 
 def _pop_marlin_opt_context():
-    pre_align = _MARLIN_OPT_CONTEXT[0]
-    no_combine_override = _MARLIN_OPT_CONTEXT[1]
-    _MARLIN_OPT_CONTEXT[0] = None
-    _MARLIN_OPT_CONTEXT[1] = False
-    return pre_align, no_combine_override
-
-
-
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+    ctx = _MARLIN_OPT_CONTEXT.get()
+    if ctx != (None, False):
+        _MARLIN_OPT_CONTEXT.set((None, False))
+    return ctx
 
 import torch
 import triton

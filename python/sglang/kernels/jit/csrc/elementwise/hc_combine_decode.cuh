@@ -167,6 +167,54 @@ struct HcCombineGate2048Params {
   float eps;
 };
 
+template <typename Storage, uint32_t kNumLoads, uint32_t kVecPairs, uint32_t kWarps>
+__device__ __forceinline__ void apply_gemma_rmsnorm_2048(
+    const Storage (&comb)[kNumLoads],
+    float sum_sq,
+    const bf16_t* weight,
+    bf16_t* normalized,
+    float eps,
+    uint32_t bid,
+    uint32_t branch,
+    uint32_t tid,
+    uint32_t warp_id,
+    float (&warp_sums)[device::kWarpThreads],
+    const device::tile::Memory<Storage>& gmem) {
+  using namespace device;
+  using BFloat16x2 = packed_t<bf16_t>;
+  const auto w_ptr = weight + static_cast<int64_t>(branch) * 2048;
+  Storage w_vec[kNumLoads];
+#pragma unroll
+  for (uint32_t j = 0; j < kNumLoads; ++j) {
+    w_vec[j] = gmem.load(w_ptr, j);
+  }
+  __syncthreads();
+  sum_sq = warp::reduce_sum(sum_sq);
+  warp_sums[warp_id] = sum_sq;
+  __syncthreads();
+  if (warp_id == 0) {
+    const float local_sum = tid < kWarps ? warp_sums[tid] : 0.0f;
+    const float total_sq = warp::reduce_sum(local_sum);
+    warp_sums[tid] = math::rsqrt(total_sq / 2048.0f + eps);
+  }
+  __syncthreads();
+  const float inv_rms = warp_sums[warp_id];
+
+  const auto n_out_ptr = normalized + static_cast<int64_t>(bid) * 2048;
+#pragma unroll
+  for (uint32_t j = 0; j < kNumLoads; ++j) {
+    Storage norm_vec;
+#pragma unroll
+    for (uint32_t i = 0; i < kVecPairs; ++i) {
+      const auto [cx, cy] = cast<fp32x2_t>(comb[j][i]);
+      const auto [wx, wy] = cast<fp32x2_t>(w_vec[j][i]);
+      norm_vec[i] = cast<BFloat16x2>(
+          fp32x2_t{cx * inv_rms * (1.0f + wx), cy * inv_rms * (1.0f + wy)});
+    }
+    gmem.store(n_out_ptr, norm_vec, j);
+  }
+}
+
 template <bool kWithNorm>
 __global__ __launch_bounds__(128) void hc_combine_gate_2048_kernel(
     const HcCombineGate2048Params __grid_constant__ params) {
@@ -216,39 +264,10 @@ __global__ __launch_bounds__(128) void hc_combine_gate_2048_kernel(
   }
 
   if constexpr (kWithNorm) {
-    const auto w_ptr = params.weight + static_cast<int64_t>(branch) * 2048;
-    Storage w_vec[kNumLoads];
-#pragma unroll
-    for (uint32_t j = 0; j < kNumLoads; ++j) {
-      w_vec[j] = gmem.load(w_ptr, j);
-    }
-
     __shared__ float warp_sums[kWarpThreads];
-    sum_sq = warp::reduce_sum(sum_sq);
-    const uint32_t warp_id = tid / kWarpThreads;
-    warp_sums[warp_id] = sum_sq;
-    __syncthreads();
-    if (warp_id == 0) {
-      const float local_sum = tid < kWarps ? warp_sums[tid] : 0.0f;
-      const float total_sq = warp::reduce_sum(local_sum);
-      warp_sums[tid] = math::rsqrt(total_sq / 2048.0f + params.eps);
-    }
-    __syncthreads();
-    const float inv_rms = warp_sums[warp_id];
-
-    const auto n_out_ptr = params.normalized + static_cast<int64_t>(bid) * 2048;
-#pragma unroll
-    for (uint32_t j = 0; j < kNumLoads; ++j) {
-      Storage norm_vec;
-#pragma unroll
-      for (uint32_t i = 0; i < kVecPairs; ++i) {
-        const auto [cx, cy] = cast<fp32x2_t>(comb[j][i]);
-        const auto [wx, wy] = cast<fp32x2_t>(w_vec[j][i]);
-        norm_vec[i] = cast<BFloat16x2>(
-            fp32x2_t{cx * inv_rms * (1.0f + wx), cy * inv_rms * (1.0f + wy)});
-      }
-      gmem.store(n_out_ptr, norm_vec, j);
-    }
+    apply_gemma_rmsnorm_2048<Storage, kNumLoads, kVecPairs, kWarps>(
+        comb, sum_sq, params.weight, params.normalized, params.eps,
+        bid, branch, tid, tid / kWarpThreads, warp_sums, gmem);
   }
 
   PDLTriggerSecondary<true>();
@@ -427,37 +446,9 @@ __global__ __launch_bounds__(128) void hc_combine_gate_2048_from_moe_kernel(
   }
 
   if constexpr (kWithNorm) {
-    const auto w_ptr = params.weight + static_cast<int64_t>(branch) * 2048;
-    Storage w_vec[kNumLoads];
-#pragma unroll
-    for (uint32_t j = 0; j < kNumLoads; ++j) {
-      w_vec[j] = gmem.load(w_ptr, j);
-    }
-    __syncthreads();
-    sum_sq = warp::reduce_sum(sum_sq);
-    warp_sums[warp_id] = sum_sq;
-    __syncthreads();
-    if (warp_id == 0) {
-      const float local_sum = tid < kWarps ? warp_sums[tid] : 0.0f;
-      const float total_sq = warp::reduce_sum(local_sum);
-      warp_sums[tid] = math::rsqrt(total_sq / 2048.0f + params.eps);
-    }
-    __syncthreads();
-    const float inv_rms = warp_sums[warp_id];
-
-    const auto n_out_ptr = params.normalized + static_cast<int64_t>(bid) * 2048;
-#pragma unroll
-    for (uint32_t j = 0; j < kNumLoads; ++j) {
-      Storage norm_vec;
-#pragma unroll
-      for (uint32_t i = 0; i < kVecPairs; ++i) {
-        const auto [cx, cy] = cast<fp32x2_t>(comb[j][i]);
-        const auto [wx, wy] = cast<fp32x2_t>(w_vec[j][i]);
-        norm_vec[i] = cast<BFloat16x2>(
-            fp32x2_t{cx * inv_rms * (1.0f + wx), cy * inv_rms * (1.0f + wy)});
-      }
-      gmem.store(n_out_ptr, norm_vec, j);
-    }
+    apply_gemma_rmsnorm_2048<Storage, kNumLoads, kVecPairs, kWarps>(
+        comb, sum_sq, params.weight, params.normalized, params.eps,
+        bid, branch, tid, warp_id, warp_sums, gmem);
   }
 
   PDLTriggerSecondary<true>();

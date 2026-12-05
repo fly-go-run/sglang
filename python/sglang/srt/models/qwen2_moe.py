@@ -1,6 +1,3 @@
-import os
-_OPT_MOE_FUSION = os.environ.get("SGLANG_OPT_MOE_FUSION", "0") == "1"
-
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Copyright 2023-2024 SGLang Team
@@ -30,15 +27,27 @@ import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.elementwise.elementwise import (
     fused_gate_sigmoid_mul,
     fused_gate_sigmoid_mul_add,
+)
+from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+    dense_fp8_targets,
+    quantize_weight_u8_g16,
+    w8a16_linear_u8_g16,
+)
+from sglang.kernels.ops.moe.fused_router_align_qwen4 import (
+    fused_router_topk_align_qwen4,
+    shared_gate_up_silu_qwen4,
 )
 from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.distributed import (
     get_pp_indices,
 )
 from sglang.srt.environ import envs
+
+_OPT_MOE_FUSION = envs.SGLANG_OPT_MOE_FUSION.get() and is_arch_support_pdl()
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hf_transformers import get_rope_config
@@ -230,10 +239,6 @@ class Qwen2MoeMLP(nn.Module):
         self._down_proj_w8 = None
 
     def finalize_shared_down_w8(self) -> bool:
-        from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
-            dense_fp8_targets,
-            quantize_weight_u8_g16,
-        )
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
         if (
@@ -270,16 +275,8 @@ class Qwen2MoeMLP(nn.Module):
             and self.gate_up_proj.bias is None
             and not torch.compiler.is_compiling()
         ):
-            from sglang.kernels.ops.moe.fused_router_align_qwen4 import (
-                shared_gate_up_silu_qwen4,
-            )
-
             x = shared_gate_up_silu_qwen4(x, self.gate_up_proj.weight)
             if self._down_proj_w8 is not None:
-                from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
-                    w8a16_linear_u8_g16,
-                )
-
                 return w8a16_linear_u8_g16(x, *self._down_proj_w8)
             x, _ = self.down_proj(x)
             return x
@@ -289,10 +286,6 @@ class Qwen2MoeMLP(nn.Module):
             return x
         x = self.act_fn(gate_up)
         if self._down_proj_w8 is not None:
-            from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
-                w8a16_linear_u8_g16,
-            )
-
             return w8a16_linear_u8_g16(x, *self._down_proj_w8)
         x, _ = self.down_proj(x)
         return x
@@ -946,10 +939,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 get_exec().moe.enable_paged_experts and is_in_breakable_cuda_graph()
             )
         ):
-            from sglang.kernels.ops.moe.fused_router_align_qwen4 import (
-                fused_router_topk_align_qwen4,
-            )
-            from sglang.srt.layers.moe.moe_runner.marlin import set_marlin_opt_context
+            from sglang.srt.layers.moe.moe_runner.marlin import marlin_opt_context
             from sglang.srt.layers.moe.topk import StandardTopKOutput
 
             hc_target = getattr(self, "_hc_target", None)
@@ -974,11 +964,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             topk_output = StandardTopKOutput(
                 topk_weights=tw, topk_ids=ti, router_logits=logits
             )
-            set_marlin_opt_context((stid, eid, ntok), no_combine_override=use_hc_defer)
-            try:
+            with marlin_opt_context((stid, eid, ntok), no_combine_override=use_hc_defer):
                 routed_out = self.experts(hidden_states, topk_output)
-            finally:
-                set_marlin_opt_context(None, False)
 
             if use_dual:
                 hidden_states.record_stream(self.alt_stream)
@@ -1005,7 +992,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
 
             fused_gate_sigmoid_mul_add(
                 hidden_states,
-                self.shared_expert_gate.weight.squeeze(),
+                self.shared_expert_gate.weight.squeeze(0),
                 shared_output,
                 routed_out,
             )

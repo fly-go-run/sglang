@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 export SGLANG_DFLASH_DRAFT_LM_HEAD_DTYPE=nvfp4
 export SGLANG_OPT_MHC_FUSION=1
 export SGLANG_DFLASH_DRAFT_BODY_DTYPE=nvfp4
@@ -16,4 +18,5 @@ export SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH=1
 export SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY=1
 export SGLANG_OPT_DFLASH_MAMBA_COMMIT_OVERLAP=1
 export SGLANG_OPT_P23_SPEC_OVERLAP=1
-exec /root/start_var.sh --enable-linear-replayssm-spec "$@"
+
+exec "${SCRIPT_DIR}/start_var.sh" --enable-linear-replayssm-spec "$@"

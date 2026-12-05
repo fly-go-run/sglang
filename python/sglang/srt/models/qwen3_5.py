@@ -45,6 +45,11 @@ from sglang.srt.configs.qwen3_5 import (
 
 # Distributed
 from sglang.srt.distributed import get_pp_indices
+from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+    fp8_w8a16_linear_g128,
+    fp8_w8a16_linear_g32_bf16tail,
+    w8a16_linear_u8_g16,
+)
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
@@ -182,8 +187,7 @@ _gdn_use_alt_stream = _is_cuda or (
 _qknorm_use_alt_stream = _is_cuda or (
     get_bool_env_var("SGLANG_QK_NORM_ALT_STREAM", "False") and _hip_use_alt_stream
 )
-import os as _os_gdn_opt
-_opt_gdn_fusion = _os_gdn_opt.environ.get("SGLANG_OPT_GDN_FUSION", "0") == "1"
+_opt_gdn_fusion = envs.SGLANG_OPT_GDN_FUSION.get()
 _gdn_decode_fused_proj_conv = (
     _is_cuda and envs.SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV.get()
 )
@@ -791,29 +795,36 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             ba.weight.data = fused[self._fused_in_proj_qkvz_width :]
             self._fused_in_proj_weight = fused
 
-        if (
-            ("gdn_out" in fp8_targets or "gdn_out_u8g16" in fp8_targets)
-            and isinstance(self.out_proj.quant_method, UnquantizedLinearMethod)
-            and self.out_proj.weight.dtype == torch.bfloat16
-            and self.out_proj.bias is None
-            and getattr(self.out_proj, "tp_size", 1) == 1
-            and self.out_proj.weight.is_cuda
-            and self.out_proj.weight.shape[1] % 128 == 0
-        ):
-            if "gdn_out_u8g16" in fp8_targets:
-                from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
-                    quantize_weight_u8_g16,
-                )
+    def finalize_out_proj_w8(self) -> bool:
+        from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+            dense_fp8_targets,
+            quantize_weight_fp8_g128,
+            quantize_weight_u8_g16,
+        )
 
-                self._out_proj_fp8 = (
-                    "u8_g16",
-                    *quantize_weight_u8_g16(self.out_proj.weight.data),
-                )
-            else:
-                self._out_proj_fp8 = quantize_weight_fp8_g128(self.out_proj.weight.data)
-            self.out_proj.weight.data = torch.empty(
-                (0,), dtype=torch.bfloat16, device=self.out_proj.weight.device
+        fp8_targets = dense_fp8_targets()
+        if (
+            ("gdn_out" not in fp8_targets and "gdn_out_u8g16" not in fp8_targets)
+            or self._out_proj_fp8 is not None
+            or not isinstance(self.out_proj.quant_method, UnquantizedLinearMethod)
+            or self.out_proj.weight.dtype != torch.bfloat16
+            or self.out_proj.bias is not None
+            or getattr(self.out_proj, "tp_size", 1) != 1
+            or not self.out_proj.weight.is_cuda
+            or self.out_proj.weight.shape[1] % 128 != 0
+        ):
+            return False
+        if "gdn_out_u8g16" in fp8_targets:
+            self._out_proj_fp8 = (
+                "u8_g16",
+                *quantize_weight_u8_g16(self.out_proj.weight.data),
             )
+        else:
+            self._out_proj_fp8 = quantize_weight_fp8_g128(self.out_proj.weight.data)
+        self.out_proj.weight.data = torch.empty(
+            (0,), dtype=torch.bfloat16, device=self.out_proj.weight.device
+        )
+        return True
 
     def _finalize_fused_fp8_in_proj(self) -> bool:
         """Pack loaded Quark per-channel FP8 projections without requantizing."""
@@ -897,10 +908,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
     def _forward_input_proj(self, hidden_states: torch.Tensor):
         if self._fused_in_proj_fp8 is not None:
-            from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
-                fp8_w8a16_linear_g32_bf16tail,
-            )
-
             x = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
             return fp8_w8a16_linear_g32_bf16tail(x, *self._fused_in_proj_fp8)
         if _use_aiter and self._fused_in_proj_weight is not None:
@@ -1173,15 +1180,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         if self._out_proj_fp8 is not None:
             if len(self._out_proj_fp8) == 4 and self._out_proj_fp8[0] == "u8_g16":
-                from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
-                    w8a16_linear_u8_g16,
-                )
-
                 return w8a16_linear_u8_g16(core_attn_out, *self._out_proj_fp8[1:])
-            from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
-                fp8_w8a16_linear_g128,
-            )
-
             return fp8_w8a16_linear_g128(core_attn_out, *self._out_proj_fp8)
         output, _ = self.out_proj(core_attn_out)
         return output
@@ -1539,10 +1538,6 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
 
     def _call_qkv_proj(self, hidden_states: torch.Tensor) -> torch.Tensor:
         if self._qkv_proj_w8 is not None:
-            from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
-                fp8_w8a16_linear_g128,
-            )
-
             x = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
             return fp8_w8a16_linear_g128(x, *self._qkv_proj_w8)
         qkv, _ = self.qkv_proj(hidden_states)
@@ -1550,10 +1545,6 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
 
     def _call_o_proj(self, attn_output: torch.Tensor) -> torch.Tensor:
         if self._o_proj_w8 is not None:
-            from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
-                fp8_w8a16_linear_g128,
-            )
-
             return fp8_w8a16_linear_g128(attn_output, *self._o_proj_w8)
         output, _ = self.o_proj(attn_output)
         return output
@@ -2018,6 +2009,7 @@ class Qwen3_5ForCausalLM(nn.Module):
                         for name in _gdn_online_mxfp4
                     )
                     module.finalize_fused_in_proj()
+                    module.finalize_out_proj_w8()
                     packed += int(module._fused_in_proj_weight is not None)
                 elif isinstance(module, Qwen3_5AttentionDecoderLayer):
                     module.finalize_dense_w8_proj()

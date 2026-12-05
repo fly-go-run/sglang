@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from functools import cache, partial
 from typing import Iterable, Optional, Tuple
 
@@ -149,7 +148,19 @@ def _logical_linear_weight_shape(
 
 
 def _dflash_draft_body_mode() -> str:
-    return os.environ.get("SGLANG_DFLASH_DRAFT_BODY_DTYPE", "").strip().lower()
+    return envs.SGLANG_DFLASH_DRAFT_BODY_DTYPE.get().strip().lower()
+
+
+def _quantize_nvfp4_4over6(w: torch.Tensor):
+    import flashinfer
+
+    w_c = w.detach().contiguous()
+    w_amax = w_c.abs().amax().float().clamp_(min=1e-6)
+    w_gsf = (448.0 * 6.0) / w_amax
+    cfg = flashinfer.NVFP44Over6Config(err_mode=flashinfer.NVFP44Over6ErrMode.MSE)
+    w_fp4, w_sf = flashinfer.nvfp4_quantize(w_c, w_gsf, nvfp4_4over6=cfg)
+    w_alpha = (1.0 / w_gsf).reshape(1)
+    return w_fp4, w_sf, w_alpha
 
 
 class _NVFP4W4A16LinearMethod:
@@ -185,6 +196,8 @@ class _NVFP4W4A16LinearMethod:
         if m == 0:
             out = x.new_empty((*orig_shape[:-1], self.out_features), dtype=x.dtype)
             return out
+        # Keep BF16 fallback for irregular prefill lengths M to avoid per-M cute-dsl JIT.
+        # Decode/verify steps use M divisible by 8 (or M=7 for single-stream DFlash block_size=8 draft).
         if self.bf16_fallback is not None and (m > 128 or (m % 8 != 0 and m != 7)):
             out = F.linear(x2d.to(self.bf16_fallback.dtype), self.bf16_fallback, bias)
         else:
@@ -222,21 +235,11 @@ def prepare_dflash_draft_body(draft_model: nn.Module) -> None:
         return
     if getattr(draft_model, "_dflash_body_quantized", False):
         return
-    import flashinfer
 
-    cfg = flashinfer.NVFP44Over6Config(err_mode=flashinfer.NVFP44Over6ErrMode.MSE)
     n_quant = 0
     bf16_bytes = 0
     fp4_bytes = 0
     freed_bytes = 0
-
-    def _quant_weight(w: torch.Tensor):
-        w_c = w.detach().contiguous()
-        w_amax = w_c.abs().amax().float().clamp_(min=1e-6)
-        w_gsf = (448.0 * 6.0) / w_amax
-        w_fp4, w_sf = flashinfer.nvfp4_quantize(w_c, w_gsf, nvfp4_4over6=cfg)
-        w_alpha = (1.0 / w_gsf).reshape(1)
-        return w_fp4, w_sf, w_alpha
 
     # 1) fc projection (keep BF16 fallback for arbitrary prefill lengths M to avoid per-M JIT)
     fc = getattr(draft_model, "fc", None)
@@ -250,7 +253,7 @@ def prepare_dflash_draft_body(draft_model: nn.Module) -> None:
             and w.shape[1] % 32 == 0
             and getattr(fc, "bias", None) is None
         ):
-            w_fp4, w_sf, w_alpha = _quant_weight(w)
+            w_fp4, w_sf, w_alpha = _quantize_nvfp4_4over6(w)
             method = _NVFP4W4A16LinearMethod(
                 w_fp4, w_sf, w_alpha, w.shape[0], w.shape[1], bf16_fallback=w.detach()
             )
@@ -281,7 +284,7 @@ def prepare_dflash_draft_body(draft_model: nn.Module) -> None:
                 or getattr(mod, "bias", None) is not None
             ):
                 continue
-            w_fp4, w_sf, w_alpha = _quant_weight(w)
+            w_fp4, w_sf, w_alpha = _quantize_nvfp4_4over6(w)
             mod.quant_method = _NVFP4W4A16LinearMethod(
                 w_fp4, w_sf, w_alpha, w.shape[0], w.shape[1], bf16_fallback=None
             )
@@ -297,7 +300,7 @@ def prepare_dflash_draft_body(draft_model: nn.Module) -> None:
 
     draft_model._dflash_body_quantized = True
     torch.cuda.empty_cache()
-    logger.warning(
+    logger.info(
         "DFLASH draft body ready: mode=nvfp4_w4a16 (4over6-mse, cute-dsl-native), "
         "layers_quantized=%d, bf16=%.1f MB -> fp4=%.1f MB (net VRAM freed=%.1f MB)",
         n_quant,
@@ -308,7 +311,7 @@ def prepare_dflash_draft_body(draft_model: nn.Module) -> None:
 
 
 def _dflash_draft_lm_head_mode() -> str:
-    return os.environ.get("SGLANG_DFLASH_DRAFT_LM_HEAD_DTYPE", "").strip().lower()
+    return envs.SGLANG_DFLASH_DRAFT_LM_HEAD_DTYPE.get().strip().lower()
 
 
 def prepare_dflash_draft_lm_head(lm_head: nn.Module) -> None:
@@ -339,23 +342,12 @@ def prepare_dflash_draft_lm_head(lm_head: nn.Module) -> None:
             k,
         )
         return
-    cache = getattr(lm_head, "_dflash_quant_cache", None)
-    if cache is not None and cache[0] == mode and cache[1] == num_org:
-        return
-    import flashinfer
-
     w = weight[:num_org].contiguous()
     if mode == "nvfp4":
-        w_amax = w.abs().amax().float().clamp_(min=1e-6)
-        w_gsf = (448.0 * 6.0) / w_amax
-        cfg = flashinfer.NVFP44Over6Config(
-            err_mode=flashinfer.NVFP44Over6ErrMode.MSE
-        )
-        w_fp4, w_sf = flashinfer.nvfp4_quantize(w, w_gsf, nvfp4_4over6=cfg)
-        w_alpha = (1.0 / w_gsf).reshape(1)
+        w_fp4, w_sf, w_alpha = _quantize_nvfp4_4over6(w)
         mb = (w_fp4.numel() + w_sf.numel()) / 1e6
         lm_head._dflash_quant_cache = (mode, num_org, (w_fp4, w_sf, w_alpha))
-        logger.warning(
+        logger.info(
             "DFLASH draft lm_head ready: mode=nvfp4_w4a16 (4over6-mse, cute-dsl-native), "
             "rows=%d, hidden=%d, cache=%.1f MB (target BF16 untouched)",
             num_org,
@@ -363,13 +355,15 @@ def prepare_dflash_draft_lm_head(lm_head: nn.Module) -> None:
             mb,
         )
     elif mode == "mxfp8":
+        import flashinfer
+
         w_q, w_sf = flashinfer.mxfp8_quantize(w, is_sf_swizzled_layout=False)
         w_sf = flashinfer.block_scale_interleave(
             w_sf.view(torch.uint8).reshape(num_org, k // 32).contiguous()
         ).contiguous()
         mb = (w_q.numel() + w_sf.numel()) / 1e6
         lm_head._dflash_quant_cache = (mode, num_org, (w_q.t(), w_sf))
-        logger.warning(
+        logger.info(
             "DFLASH draft lm_head ready: mode=mxfp8 (b12x), "
             "rows=%d, hidden=%d, cache=%.1f MB (target BF16 untouched)",
             num_org,
