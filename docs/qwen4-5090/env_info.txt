@@ -1,0 +1,21 @@
+=== Date ===
+Sat Dec  5 07:06:51 UTC 2026
+=== Python ===
+Python 3.12.3
+=== PyTorch / CUDA / FlashInfer / SGLang ===
+torch: 2.14.1+cu130 cuda: 13.0
+sglang: /root/src/sglang/python/sglang/__init__.py 0.0.0.dev0
+flashinfer: 0.7.4 /root/venv/lib/python3.12/site-packages/flashinfer/__init__.py
+sgl_kernel: 0.4.11 /root/venv/lib/python3.12/site-packages/sgl_kernel/__init__.py
+=== nvcc ===
+nvcc: NVIDIA (R) Cuda compiler driver
+Copyright (c) 2005-2025 NVIDIA Corporation
+Built on Wed_Aug_20_01:58:59_PM_PDT_2025
+Cuda compilation tools, release 13.0, V13.0.88
+Build cuda_13.0.r13.0/compiler.36424714_0
+=== nvidia-smi ===
+name, driver_version, memory.total [MiB], compute_cap
+NVIDIA GeForce RTX 5090, 595.99.02, 32607 MiB, 12.0
+=== Model dirs (filenames & sizes only, no weights copied) ===
+-rw-r--r-- 1 root root 2.1K Dec  4 08:51 /root/models/Qwen4-35B-A3B-Dflash2/config.json
+-rw-r--r-- 1 root root  26K Dec  4 08:51 /root/models/Qwen4-35B-A3B-NVFP4/config.json
