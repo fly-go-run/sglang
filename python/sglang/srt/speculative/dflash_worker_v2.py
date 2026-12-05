@@ -2812,6 +2812,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         bs: int,
         target_predict: Optional[torch.Tensor] = None,
         cutoff_verify_lens: Optional[torch.Tensor] = None,
+        compact_rows_bs1: Optional[int] = None,
     ):
         """With cutoff_verify_lens, request i accepts at most
         cutoff_verify_lens[i] - 1 drafts and takes its bonus from the last row
@@ -2851,7 +2852,17 @@ class DFlashWorkerV2(BaseSpecWorker):
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_SAMPLE, bonus)
         else:
             if target_predict is None:
-                target_predict = torch.argmax(next_token_logits, dim=-1)
+                if (
+                    bs == 1
+                    and compact_rows_bs1 is not None
+                    and 0 < compact_rows_bs1 < int(self.block_size)
+                ):
+                    pred_k = torch.argmax(next_token_logits[:compact_rows_bs1], dim=-1)
+                    target_predict = torch.nn.functional.pad(
+                        pred_k, (0, int(self.block_size) - compact_rows_bs1)
+                    )
+                else:
+                    target_predict = torch.argmax(next_token_logits, dim=-1)
             target_predict = target_predict.view(bs, int(self.block_size))
             self._tp_sync.sync(SpecTpSyncSite.DFLASH_ACCEPT_GREEDY, target_predict)
             if cutoff_verify_lens is not None:
@@ -3678,6 +3689,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             bs=bs,
             target_predict=target_predict,
             cutoff_verify_lens=None if layout is None else layout.verify_lens,
+            compact_rows_bs1=(
+                int(layout.graph_num_tokens)
+                if (run_compact and bs == 1 and layout is not None)
+                else None
+            ),
         )
         verify.commit(
             batch,

@@ -306,36 +306,53 @@ def _prepare_ple_batch(
     tokens = input_ids[:processed_tokens]
     positions = torch.arange(processed_tokens, device=tokens.device, dtype=torch.long)
     packed_query_start_loc = None
+    valid_tokens = None
 
     if mode.is_target_verify():
         assert forward_batch.spec_info is not None
         row_width = int(forward_batch.spec_info.draft_token_num)
-        if row_width <= 0 or processed_tokens % row_width != 0:
-            raise RuntimeError(
-                "target verify rows must contain complete draft strides: "
-                f"{processed_tokens=} {row_width=}"
+        ragged_layout = forward_batch.ragged_verify_layout
+        if ragged_layout is not None:
+            lengths = ragged_layout.verify_lens.long()
+            query_start_loc = ragged_layout.qo_indptr_device.long()
+            sequence_count = lengths.shape[0]
+            req_indices = torch.searchsorted(query_start_loc, positions, right=True) - 1
+            if processed_tokens:
+                req_indices = req_indices.clamp(min=0, max=sequence_count - 1)
+            raw_offsets = positions - query_start_loc.index_select(0, req_indices)
+            valid_tokens = (raw_offsets >= 0) & (
+                raw_offsets < lengths.index_select(0, req_indices)
             )
-        sequence_count = processed_tokens // row_width
-        # Eager verify rows can be shorter than the row stride;
-        # ignore the synthetic one-token lengths from DP attention's verify-as-EXTEND.
-        lengths = (
-            forward_batch.extend_seq_lens[:sequence_count].long()
-            if forward_batch.forward_mode.is_target_verify()
-            and forward_batch.extend_seq_lens is not None
-            else torch.full(
-                (sequence_count,),
-                row_width,
-                dtype=torch.long,
-                device=tokens.device,
+            token_offsets = torch.where(
+                valid_tokens, raw_offsets, torch.zeros_like(raw_offsets)
             )
-        )
-        if lengths.shape[0] != sequence_count:
-            raise RuntimeError(
-                "target verify length metadata does not match its fixed rows: "
-                f"{lengths.shape[0]=} {sequence_count=}"
+        else:
+            if row_width <= 0 or processed_tokens % row_width != 0:
+                raise RuntimeError(
+                    "target verify rows must contain complete draft strides: "
+                    f"{processed_tokens=} {row_width=}"
+                )
+            sequence_count = processed_tokens // row_width
+            # Eager verify rows can be shorter than the row stride;
+            # ignore the synthetic one-token lengths from DP attention's verify-as-EXTEND.
+            lengths = (
+                forward_batch.extend_seq_lens[:sequence_count].long()
+                if forward_batch.forward_mode.is_target_verify()
+                and forward_batch.extend_seq_lens is not None
+                else torch.full(
+                    (sequence_count,),
+                    row_width,
+                    dtype=torch.long,
+                    device=tokens.device,
+                )
             )
-        req_indices = torch.div(positions, row_width, rounding_mode="floor")
-        token_offsets = positions - req_indices * row_width
+            if lengths.shape[0] != sequence_count:
+                raise RuntimeError(
+                    "target verify length metadata does not match its fixed rows: "
+                    f"{lengths.shape[0]=} {sequence_count=}"
+                )
+            req_indices = torch.div(positions, row_width, rounding_mode="floor")
+            token_offsets = positions - req_indices * row_width
     elif mode.is_decode():
         lengths = torch.ones(processed_tokens, dtype=torch.long, device=tokens.device)
         row_width = 1
@@ -366,13 +383,14 @@ def _prepare_ple_batch(
         token_offsets = positions - query_start_loc.index_select(0, req_indices)
 
     sequence_count = lengths.shape[0]
-    if use_decode_fast_path:
-        # One token per decode row: every offset is valid, no index-select needed.
-        valid_tokens = torch.ones(
-            processed_tokens, dtype=torch.bool, device=tokens.device
-        )
-    else:
-        valid_tokens = token_offsets < lengths.index_select(0, req_indices)
+    if valid_tokens is None:
+        if use_decode_fast_path:
+            # One token per decode row: every offset is valid, no index-select needed.
+            valid_tokens = torch.ones(
+                processed_tokens, dtype=torch.bool, device=tokens.device
+            )
+        else:
+            valid_tokens = token_offsets < lengths.index_select(0, req_indices)
 
     # The forward's resolved slots: the request table may already be reused here.
     # Graph replay marks padded rows -1; the clamp sends them to dummy slot 0.
@@ -398,9 +416,19 @@ def _prepare_ple_batch(
         if out_cache_loc is not None and mode.is_decode():
             valid = valid & out_cache_loc[:sequence_count].ne(0)
         elif out_cache_loc is not None and mode.is_target_verify():
-            valid = valid & out_cache_loc[:processed_tokens].reshape(
-                sequence_count, row_width
-            ).ne(0).any(dim=1)
+            if forward_batch.ragged_verify_layout is not None:
+                anchor_pos = (
+                    forward_batch.ragged_verify_layout.qo_indptr_device[:-1]
+                    .long()
+                    .clamp(min=0, max=max(processed_tokens - 1, 0))
+                )
+                valid = valid & out_cache_loc[:processed_tokens].index_select(
+                    0, anchor_pos
+                ).ne(0)
+            else:
+                valid = valid & out_cache_loc[:processed_tokens].reshape(
+                    sequence_count, row_width
+                ).ne(0).any(dim=1)
         state_indices = torch.where(
             valid, state_indices, torch.zeros_like(state_indices)
         )
@@ -413,13 +441,28 @@ def _prepare_ple_batch(
             # this view is the padded tensor the general path would materialize.
             padded = tokens.unsqueeze(1)
         else:
-            padded = tokens.new_full((sequence_count, row_width), ngram_eos_token_id)
-            if processed_tokens:
-                padded[req_indices, token_offsets] = torch.where(
-                    valid_tokens,
-                    tokens,
-                    tokens.new_full((), ngram_eos_token_id),
+            if forward_batch.ragged_verify_layout is not None:
+                padded = tokens.new_full(
+                    (sequence_count, row_width + 1), ngram_eos_token_id
                 )
+                if processed_tokens:
+                    scatter_offsets = torch.where(
+                        valid_tokens,
+                        token_offsets,
+                        torch.full_like(token_offsets, row_width),
+                    )
+                    padded[req_indices, scatter_offsets] = tokens
+                padded = padded[:, :row_width]
+            else:
+                padded = tokens.new_full(
+                    (sequence_count, row_width), ngram_eos_token_id
+                )
+                if processed_tokens:
+                    padded[req_indices, token_offsets] = torch.where(
+                        valid_tokens,
+                        tokens,
+                        tokens.new_full((), ngram_eos_token_id),
+                    )
         # Read once, before the layer loop: wait for the layer whose host
         # load-back restores the context.
         router = get_token_to_kv_pool().layer_router
@@ -461,8 +504,13 @@ def _commit_ple_batch(batch: Optional[_PLEBatch], forward_batch: ForwardBatch) -
     context_len = context.shape[1] - batch.row_width
     if batch.mode.is_target_verify():
         step_contexts = context.unfold(1, context_len, 1)[:, 1:]
-        valid_steps = batch.valid_tokens.reshape(
-            batch.lengths.shape[0], batch.row_width
+        valid_steps = (
+            torch.arange(
+                batch.row_width,
+                device=batch.lengths.device,
+                dtype=batch.lengths.dtype,
+            ).unsqueeze(0)
+            < batch.lengths.unsqueeze(1)
         )
         dst_indices_raw = select_verify_intermediate_state_indices(
             None,
@@ -1359,10 +1407,22 @@ class Qwen4ExpPLELayer(nn.Module):
             return F.silu(conv_output)
 
         state = conv_state.index_select(0, batch.state_indices).to(dtype=x.dtype)
-        padded_seq = x.new_zeros(
-            (batch.lengths.shape[0], batch.row_width, self.conv_channels)
-        )
-        padded_seq[batch.req_indices, batch.token_offsets] = x
+        if forward_batch.ragged_verify_layout is not None:
+            padded_seq = x.new_zeros(
+                (batch.lengths.shape[0], batch.row_width + 1, self.conv_channels)
+            )
+            scatter_offsets = torch.where(
+                batch.valid_tokens,
+                batch.token_offsets,
+                torch.full_like(batch.token_offsets, batch.row_width),
+            )
+            padded_seq[batch.req_indices, scatter_offsets] = x
+            padded_seq = padded_seq[:, : batch.row_width, :]
+        else:
+            padded_seq = x.new_zeros(
+                (batch.lengths.shape[0], batch.row_width, self.conv_channels)
+            )
+            padded_seq[batch.req_indices, batch.token_offsets] = x
         conv_input = torch.cat([state, padded_seq.transpose(1, 2)], dim=-1)
         # Decode/verify use the graph-capturable NPU kernel. Its output is
         # already [B, W, C]; ordinary prefill retains native convolution.
@@ -1403,9 +1463,14 @@ class Qwen4ExpPLELayer(nn.Module):
                             0,
                         )
                     )
-                valid_steps = batch.valid_tokens.reshape(
-                    batch.lengths.shape[0], batch.row_width, 1, 1
-                )
+                valid_steps = (
+                    torch.arange(
+                        batch.row_width,
+                        device=batch.lengths.device,
+                        dtype=batch.lengths.dtype,
+                    ).unsqueeze(0)
+                    < batch.lengths.unsqueeze(1)
+                ).unsqueeze(-1).unsqueeze(-1)
                 intermediate_state = torch.where(
                     valid_steps,
                     intermediate_state,
