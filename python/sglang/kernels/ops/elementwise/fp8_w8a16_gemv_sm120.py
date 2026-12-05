@@ -58,7 +58,7 @@ def target_lm_head_w8_enabled() -> bool:
 @cache_once
 def _jit_module():
     return load_jit(
-        "fp8_dequant_g128_sm120_v3",
+        "fp8_dequant_g128_sm120_v4",
         cuda_files=["elementwise/fp8_w8a16_gemv_sm120.cuh"],
         cuda_wrappers=[
             ("dequant_g128", "sglang::dense_fp8::sm120::Sm120Fp8W8A16::dequant_g128"),
@@ -69,6 +69,10 @@ def _jit_module():
             (
                 "dequant_int8_g32",
                 "sglang::dense_fp8::sm120::Sm120Fp8W8A16::dequant_int8_g32",
+            ),
+            (
+                "dequant_uint8_g16",
+                "sglang::dense_fp8::sm120::Sm120Fp8W8A16::dequant_uint8_g16",
             ),
         ],
     )
@@ -738,3 +742,161 @@ def target_lm_head_w8_matmul(
         **pdl_kw,
     )
     return out
+
+
+@triton.jit
+def _w8a16_g16_asym_gemv_kernel(
+    x_ptr,
+    w_ptr,
+    sT_ptr,
+    zT_ptr,
+    y_ptr,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    SPLIT_K: tl.constexpr,
+    USE_GDC: tl.constexpr,
+):
+    """Blackwell PDL uint8 g16-asymmetric W8A16 GEMV with coalesced [G, N] scales."""
+    if USE_GDC:
+        tl.extra.cuda.gdc_wait()
+    pid_n = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    offs_m = tl.arange(0, BM)
+    offs_n = pid_n * BN + tl.arange(0, BN)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+
+    k_per_split: tl.constexpr = K // SPLIT_K
+    k_start = pid_k * k_per_split
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+
+    for k_rel in tl.static_range(0, k_per_split, 128):
+        k_off = k_start + k_rel
+        offs_k = k_off + tl.arange(0, 128)
+        x_tile = tl.load(
+            x_ptr + offs_m[:, None] * K + offs_k[None, :],
+            mask=mask_m[:, None],
+            other=0.0,
+        )
+        w_q = tl.load(
+            w_ptr + offs_n[:, None] * K + offs_k[None, :],
+            mask=mask_n[:, None],
+            other=0,
+            eviction_policy="evict_first",
+        )
+        g0 = k_off // 16
+        og = g0 + tl.arange(0, 8)
+        s_tile = tl.trans(
+            tl.load(
+                sT_ptr + og[:, None] * N + offs_n[None, :],
+                mask=mask_n[None, :],
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+        )
+        z_tile = tl.trans(
+            tl.load(
+                zT_ptr + og[:, None] * N + offs_n[None, :],
+                mask=mask_n[None, :],
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+        )
+        w_deq = (
+            tl.reshape(w_q.to(tl.float32), (BN, 8, 16)) * s_tile[:, :, None]
+            + z_tile[:, :, None]
+        ).to(tl.bfloat16)
+        w_deq = tl.reshape(w_deq, (BN, 128))
+        acc += tl.dot(x_tile, tl.trans(w_deq), out_dtype=tl.float32)
+
+    if SPLIT_K == 1:
+        tl.store(
+            y_ptr + offs_m[:, None] * N + offs_n[None, :],
+            acc.to(tl.bfloat16),
+            mask=mask_m[:, None] & mask_n[None, :],
+        )
+    else:
+        tl.store(
+            y_ptr + pid_k * (M * N) + offs_m[:, None] * N + offs_n[None, :],
+            acc,
+            mask=mask_m[:, None] & mask_n[None, :],
+        )
+    if USE_GDC:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def quantize_weight_u8_g16(
+    w_bf16: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize [N, K] BF16 linear weight into uint8 group-16 asymmetric with coalesced [G, N] scales."""
+    N, K = w_bf16.shape
+    assert K % 128 == 0
+    wf = w_bf16.float().view(N, K // 16, 16)
+    z = wf.amin(dim=-1).to(torch.bfloat16)
+    s = ((wf.amax(dim=-1) - z.float()) / 255.0).clamp(min=1e-12).to(torch.bfloat16)
+    q = (
+        ((wf - z.float().unsqueeze(-1)) / s.float().unsqueeze(-1))
+        .round()
+        .clamp(0.0, 255.0)
+        .to(torch.uint8)
+        .view(N, K)
+        .contiguous()
+    )
+    return q, s.t().contiguous(), z.t().contiguous()
+
+
+def w8a16_linear_u8_g16(
+    x: torch.Tensor,
+    w_q: torch.Tensor,
+    w_sT: torch.Tensor,
+    w_zT: torch.Tensor,
+) -> torch.Tensor:
+    """W8A16 uint8 g16-asymmetric linear: Triton PDL GEMV (M<=64), CUDA dequant+cuBLAS (M>64)."""
+    orig_shape = x.shape
+    x2 = x.reshape(-1, orig_shape[-1])
+    M, K = x2.shape
+    N = w_q.shape[0]
+    if M == 0:
+        return torch.empty((*orig_shape[:-1], N), dtype=torch.bfloat16, device=x.device)
+    if 1 <= M <= 64:
+        x2 = x2.contiguous()
+        bm = 16 if M <= 16 else (32 if M <= 32 else 64)
+        bn = 32
+        if N <= 2560 and K >= 4096 and K % 2048 == 0 and M <= 16:
+            sk, nw = 16, 2
+        elif N <= 2560 and K >= 2048 and K % 1024 == 0 and M <= 16:
+            sk, nw = 8, 2
+        elif N <= 2560 and K >= 512 and K % 512 == 0 and M <= 16:
+            sk, nw = 4, 2
+        elif K >= 1024 and K % 256 == 0 and M <= 16:
+            sk, nw = 2, 4
+        else:
+            sk, nw = 1, 4
+        use_pdl = is_arch_support_pdl()
+        pdl_kw = {"USE_GDC": True, "launch_pdl": True} if use_pdl else {"USE_GDC": False}
+        y = torch.empty((M, N), dtype=torch.bfloat16, device=x.device)
+        if sk == 1:
+            _w8a16_g16_asym_gemv_kernel[(triton.cdiv(N, bn), 1)](
+                x2, w_q, w_sT, w_zT, y,
+                M, N=N, K=K, BM=bm, BN=bn, SPLIT_K=1,
+                num_warps=nw, num_stages=3, **pdl_kw,
+            )
+        else:
+            part = torch.empty((sk, M, N), dtype=torch.float32, device=x.device)
+            _w8a16_g16_asym_gemv_kernel[(triton.cdiv(N, bn), sk)](
+                x2, w_q, w_sT, w_zT, part,
+                M, N=N, K=K, BM=bm, BN=bn, SPLIT_K=sk,
+                num_warps=nw, num_stages=3, **pdl_kw,
+            )
+            _reduce_splitk_kernel[(triton.cdiv(M * N, 256),)](
+                part, y, MN=M * N, SPLIT_K=sk, BLOCK=256,
+                num_warps=4, **pdl_kw,
+            )
+        return y.view(*orig_shape[:-1], N)
+
+    w_bf16 = torch.empty((N, K), dtype=torch.bfloat16, device=x.device)
+    _jit_module().dequant_uint8_g16(w_q, w_sT, w_zT, w_bf16)
+    return F.linear(x2, w_bf16).view(*orig_shape[:-1], N)

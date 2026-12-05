@@ -3088,7 +3088,9 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 f"{skipped_visual_count} visual weights"
             )
 
-        w8_counts = {"gdn_in": 0, "gdn_out": 0, "qsa_qkv": 0, "qsa_o": 0}
+        from sglang.srt.models.qwen2_moe import Qwen2MoeMLP
+
+        w8_counts = {"gdn_in": 0, "gdn_out": 0, "qsa_qkv": 0, "qsa_o": 0, "shared_down": 0}
         for module in self.modules():
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
@@ -3098,20 +3100,24 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 module.finalize_dense_w8_proj()
                 w8_counts["qsa_qkv"] += int(module._qkv_proj_w8 is not None)
                 w8_counts["qsa_o"] += int(module._o_proj_w8 is not None)
+            elif isinstance(module, Qwen2MoeMLP):
+                w8_counts["shared_down"] += int(module.finalize_shared_down_w8())
         if any(w8_counts.values()):
+            torch.cuda.empty_cache()
             from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
                 dense_w8_dtype,
                 dense_w8_group_size,
             )
 
             logger.info(
-                "Dense W8A16 g%d (%s) enabled: gdn_in=%d gdn_out=%d qsa_qkv=%d qsa_o=%d",
+                "Dense W8A16 g%d (%s) enabled: gdn_in=%d gdn_out=%d qsa_qkv=%d qsa_o=%d shared_down=%d",
                 dense_w8_group_size(),
                 dense_w8_dtype(),
                 w8_counts["gdn_in"],
                 w8_counts["gdn_out"],
                 w8_counts["qsa_qkv"],
                 w8_counts["qsa_o"],
+                w8_counts["shared_down"],
             )
 
         if self.pp_group.is_last_rank and hasattr(self, "lm_head"):

@@ -227,6 +227,31 @@ class Qwen2MoeMLP(nn.Module):
         # Lazily derived after weight load (input_scale_inv does not exist yet
         # at construction time); the fused kernel requires a 1-D global scale.
         self._down_input_scale_inv_1d = None
+        self._down_proj_w8 = None
+
+    def finalize_shared_down_w8(self) -> bool:
+        from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+            dense_fp8_targets,
+            quantize_weight_u8_g16,
+        )
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        if (
+            "shared_down_u8g16" not in dense_fp8_targets()
+            or self._down_proj_w8 is not None
+            or not isinstance(self.down_proj.quant_method, UnquantizedLinearMethod)
+            or self.down_proj.weight.dtype != torch.bfloat16
+            or self.down_proj.bias is not None
+            or getattr(self.down_proj, "tp_size", 1) != 1
+            or not self.down_proj.weight.is_cuda
+            or self.down_proj.weight.shape[1] % 128 != 0
+        ):
+            return False
+        self._down_proj_w8 = quantize_weight_u8_g16(self.down_proj.weight.data)
+        self.down_proj.weight.data = torch.empty(
+            (0,), dtype=torch.bfloat16, device=self.down_proj.weight.device
+        )
+        return True
 
     def forward(
         self,
@@ -250,6 +275,12 @@ class Qwen2MoeMLP(nn.Module):
             )
 
             x = shared_gate_up_silu_qwen4(x, self.gate_up_proj.weight)
+            if self._down_proj_w8 is not None:
+                from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+                    w8a16_linear_u8_g16,
+                )
+
+                return w8a16_linear_u8_g16(x, *self._down_proj_w8)
             x, _ = self.down_proj(x)
             return x
         gate_up, _ = self.gate_up_proj(x)
@@ -257,6 +288,12 @@ class Qwen2MoeMLP(nn.Module):
             x, _ = self.down_proj(silu_and_mul_fp4_quant(self, gate_up))
             return x
         x = self.act_fn(gate_up)
+        if self._down_proj_w8 is not None:
+            from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+                w8a16_linear_u8_g16,
+            )
+
+            return w8a16_linear_u8_g16(x, *self._down_proj_w8)
         x, _ = self.down_proj(x)
         return x
 

@@ -131,6 +131,41 @@ __global__ void int8_dequant_g32_bf16_kernel(
   *reinterpret_cast<uint4*>(w_bf16 + (idx << 4) + 8) = *reinterpret_cast<const uint4*>(out8 + 4);
 }
 
+__global__ void uint8_dequant_g16_bf16_kernel(
+    const uint8_t* __restrict__ w_u8,
+    const __nv_bfloat16* __restrict__ w_sT,
+    const __nv_bfloat16* __restrict__ w_zT,
+    __nv_bfloat16* __restrict__ w_bf16,
+    int64_t total_vec16,
+    int32_t N,
+    int32_t vec16_per_row) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (idx >= total_vec16) return;
+  const int64_t row = idx / vec16_per_row;
+  const int32_t g = static_cast<int32_t>(idx - row * vec16_per_row);  // 16 elems = 1 vec16 = 1 group!
+  const int64_t sg_off = static_cast<int64_t>(g) * N + row;
+  const float s = __bfloat162float(w_sT[sg_off]);
+  const float z = __bfloat162float(w_zT[sg_off]);
+  const uint4 w16 = ptx::ld_cs_u4(w_u8 + (idx << 4));
+
+  auto cvt_store = [&](uint32_t u32, __nv_bfloat162* dst) {
+    const uint8_t b0 = static_cast<uint8_t>(u32 & 0xFFu);
+    const uint8_t b1 = static_cast<uint8_t>((u32 >> 8) & 0xFFu);
+    const uint8_t b2 = static_cast<uint8_t>((u32 >> 16) & 0xFFu);
+    const uint8_t b3 = static_cast<uint8_t>((u32 >> 24) & 0xFFu);
+    dst[0] = __float22bfloat162_rn(make_float2(static_cast<float>(b0) * s + z, static_cast<float>(b1) * s + z));
+    dst[1] = __float22bfloat162_rn(make_float2(static_cast<float>(b2) * s + z, static_cast<float>(b3) * s + z));
+  };
+
+  __nv_bfloat162 out8[8];
+  cvt_store(w16.x, out8 + 0);
+  cvt_store(w16.y, out8 + 2);
+  cvt_store(w16.z, out8 + 4);
+  cvt_store(w16.w, out8 + 6);
+  *reinterpret_cast<uint4*>(w_bf16 + (idx << 4)) = *reinterpret_cast<const uint4*>(out8 + 0);
+  *reinterpret_cast<uint4*>(w_bf16 + (idx << 4) + 8) = *reinterpret_cast<const uint4*>(out8 + 4);
+}
+
 struct Sm120Fp8W8A16 {
   static void dequant_g128(
       tvm::ffi::TensorView w_fp8,
@@ -198,6 +233,31 @@ struct Sm120Fp8W8A16 {
         static_cast<__nv_bfloat16*>(w_bf16.data_ptr()),
         total_vec16,
         K >> 5,
+        vec16_per_row);
+  }
+
+  static void dequant_uint8_g16(
+      tvm::ffi::TensorView w_u8,
+      tvm::ffi::TensorView w_sT,
+      tvm::ffi::TensorView w_zT,
+      tvm::ffi::TensorView w_bf16) {
+    using namespace host;
+    const auto dev = w_u8.device();
+    const int32_t N = static_cast<int32_t>(w_u8.size(0));
+    const int32_t K = static_cast<int32_t>(w_u8.size(1));
+    CHECK_HOST((K % 16) == 0) << "K must be divisible by 16";
+    const int32_t vec16_per_row = K >> 4;
+    const int64_t total_vec16 = static_cast<int64_t>(N) * vec16_per_row;
+    const int threads = 256;
+    const int grid = static_cast<int>((total_vec16 + threads - 1) / threads);
+    LaunchKernel(grid, threads, dev)(
+        uint8_dequant_g16_bf16_kernel,
+        static_cast<const uint8_t*>(w_u8.data_ptr()),
+        static_cast<const __nv_bfloat16*>(w_sT.data_ptr()),
+        static_cast<const __nv_bfloat16*>(w_zT.data_ptr()),
+        static_cast<__nv_bfloat16*>(w_bf16.data_ptr()),
+        total_vec16,
+        N,
         vec16_per_row);
   }
 };

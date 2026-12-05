@@ -792,7 +792,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             self._fused_in_proj_weight = fused
 
         if (
-            "gdn_out" in fp8_targets
+            ("gdn_out" in fp8_targets or "gdn_out_u8g16" in fp8_targets)
             and isinstance(self.out_proj.quant_method, UnquantizedLinearMethod)
             and self.out_proj.weight.dtype == torch.bfloat16
             and self.out_proj.bias is None
@@ -800,7 +800,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             and self.out_proj.weight.is_cuda
             and self.out_proj.weight.shape[1] % 128 == 0
         ):
-            self._out_proj_fp8 = quantize_weight_fp8_g128(self.out_proj.weight.data)
+            if "gdn_out_u8g16" in fp8_targets:
+                from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+                    quantize_weight_u8_g16,
+                )
+
+                self._out_proj_fp8 = (
+                    "u8_g16",
+                    *quantize_weight_u8_g16(self.out_proj.weight.data),
+                )
+            else:
+                self._out_proj_fp8 = quantize_weight_fp8_g128(self.out_proj.weight.data)
             self.out_proj.weight.data = torch.empty(
                 (0,), dtype=torch.bfloat16, device=self.out_proj.weight.device
             )
@@ -1162,6 +1172,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
         if self._out_proj_fp8 is not None:
+            if len(self._out_proj_fp8) == 4 and self._out_proj_fp8[0] == "u8_g16":
+                from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
+                    w8a16_linear_u8_g16,
+                )
+
+                return w8a16_linear_u8_g16(core_attn_out, *self._out_proj_fp8[1:])
             from sglang.kernels.ops.elementwise.fp8_w8a16_gemv_sm120 import (
                 fp8_w8a16_linear_g128,
             )
